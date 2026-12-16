@@ -67,7 +67,11 @@ final class ProximityEngine: BluetoothMonitorDelegate {
 
     private lazy var knownDeviceName: String? = settings.deviceName
 
-    private var calibration: (samples: [Int], completion: (Int?) -> Void)?
+    /// Raw samples being collected for one calibration step.
+    private var measurement: (samples: [Int], completion: ([Int]) -> Void)?
+    /// True for the whole calibration wizard. Lock decisions pause, so carrying
+    /// the phone to the second point doesn't lock the Mac midway.
+    private var calibrationSession = false
 
     init(settings: Settings) {
         self.settings = settings
@@ -236,28 +240,49 @@ final class ProximityEngine: BluetoothMonitorDelegate {
         }
     }
 
-    /// Collects raw RSSI for `duration` seconds and reports the median.
-    func calibrate(duration: TimeInterval = 8, completion: @escaping (Int?) -> Void) {
-        calibration = ([], completion)
+    func beginCalibration() {
+        calibrationSession = true
+        onUpdate?()
+    }
+
+    /// Ends the wizard. `result` (nil = cancelled) replaces the distance model.
+    func endCalibration(saving result: TwoPointCalibration.Result?) {
+        calibrationSession = false
+        measurement = nil
+        if let result {
+            settings.rssiAtOneMeter = result.rssiAtOneMeter
+            settings.pathLossExponent = result.pathLossExponent
+            note(String(format: "Calibrated: %.0f dBm at 1 m, fade factor n = %.2f",
+                        result.rssiAtOneMeter, result.pathLossExponent))
+        }
+        estimator.reset()
+        policy.resetTimers()
+        lastSignal = Date()
+        startGracePeriod(5)
+        onUpdate?()
+    }
+
+    /// Collects raw RSSI samples for `duration` seconds.
+    func measure(duration: TimeInterval = 8, completion: @escaping ([Int]) -> Void) {
+        measurement = ([], completion)
+        onUpdate?()
         DispatchQueue.main.asyncAfter(deadline: .now() + duration) { [weak self] in
-            guard let self, let cal = self.calibration else { return }
-            self.calibration = nil
-            let median = DistanceEstimator.median(cal.samples.map { Double($0) }).map { Int($0.rounded()) }
-            if let median { self.settings.rssiAtOneMeter = Double(median) }
-            self.estimator.reset()
-            self.settingsChanged()
-            cal.completion(median)
+            guard let self, let m = self.measurement else { return }
+            self.measurement = nil
+            self.onUpdate?()
+            m.completion(m.samples)
         }
     }
 
-    var isCalibrating: Bool { calibration != nil }
+    var isCalibrating: Bool { calibrationSession || measurement != nil }
+    var isMeasuring: Bool { measurement != nil }
 
     // MARK: - BluetoothMonitorDelegate
 
     func bluetoothMonitor(_ monitor: BluetoothMonitor, didReceiveRSSI rssi: Int) {
         lastSignal = Date()
         estimator.add(rssi: rssi)
-        calibration?.samples.append(rssi)
+        measurement?.samples.append(rssi)
         // Cheap string compare per sample; UserDefaults is only written when the name changes.
         if let name = monitor.targetName, name != knownDeviceName {
             knownDeviceName = name

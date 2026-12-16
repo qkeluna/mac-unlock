@@ -31,7 +31,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let screenAwakeItem = NSMenuItem(title: "Don't Lock During Video or Calls", action: #selector(toggleScreenAwake), keyEquivalent: "")
     private let unlockWindowMenu = NSMenu()
     private let activityMenu = NSMenu()
-    private let calibrateItem = NSMenuItem(title: "Calibrate at 1 Meter…", action: #selector(calibrate), keyEquivalent: "")
+    private let calibrateItem = NSMenuItem(title: "Calibrate Distance…", action: #selector(calibrate), keyEquivalent: "")
     private let autoUnlockItem = NSMenuItem(title: "Unlock When I Return", action: #selector(toggleAutoUnlock), keyEquivalent: "")
     private let passwordItem = NSMenuItem(title: "Set Login Password…", action: #selector(setPassword), keyEquivalent: "")
     private let loginItem = NSMenuItem(title: "Launch at Login", action: #selector(toggleLaunchAtLogin), keyEquivalent: "")
@@ -266,7 +266,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         default: return ("idle", "Starting Bluetooth…")
         }
         if !s.hasDevice { return ("idle", "Choose your iPhone to start") }
-        if engine.isCalibrating { return ("idle", "Calibrating — keep your iPhone 1 m away") }
+        if engine.isMeasuring { return ("idle", "Measuring — keep your iPhone still") }
+        if engine.isCalibrating { return ("paused", "Calibrating — locking paused") }
         if !s.enabled { return ("paused", "Paused") }
 
         let distance = s.distance.map { "~" + Self.format(meters: $0) } ?? "no signal"
@@ -423,27 +424,151 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         engine.testUnlock()
     }
 
+    // MARK: - Calibration wizard
+
+    /// Two steps: 1 m, then a second, farther distance. Locking is paused for
+    /// the whole wizard so carrying the phone away doesn't lock the Mac.
     @objc private func calibrate() {
         let alert = NSAlert()
-        alert.messageText = "Calibrate at 1 meter"
-        alert.informativeText = "Place your iPhone about 1 meter (3 ft) from your Mac, unlocked and screen on, then click Start. Measuring takes 8 seconds.\n\nCurrent reference: \(Int(settings.rssiAtOneMeter)) dBm."
-        alert.addButton(withTitle: "Start")
-        alert.addButton(withTitle: "Cancel")
-        guard runModal(alert) == .alertFirstButtonReturn else { return }
+        alert.messageText = "Calibrate distance — step 1 of 2"
+        alert.informativeText = """
+        Put your iPhone 1 meter (about 3 ft) from your Mac, with nothing in between. \
+        Keep it still while measuring (8 seconds).
 
-        engine.calibrate { [weak self] median in
-            let done = NSAlert()
-            if let median {
-                done.messageText = "Calibrated"
-                done.informativeText = "Signal at 1 m: \(median) dBm. Distances are now measured relative to this."
-            } else {
-                done.messageText = "No signal received"
-                done.informativeText = "Make sure the right iPhone is selected and its screen is on, then try again."
-                done.alertStyle = .warning
-            }
-            self?.runModal(done)
+        Locking is paused until calibration is finished.
+        """
+        alert.addButton(withTitle: "Measure at 1 m")
+        alert.addButton(withTitle: "Cancel")
+        engine.beginCalibration()
+        guard runModal(alert) == .alertFirstButtonReturn else { return finishCalibration(nil) }
+
+        measureStep { [weak self] near in
+            guard let self else { return }
+            guard let near else { return self.finishCalibration(nil) }
+            self.calibrateSecondPoint(nearRSSI: near)
         }
+    }
+
+    private func calibrateSecondPoint(nearRSSI: Double) {
+        let distances = [2.0, 3.0, 4.0, 5.0]
+        let popup = NSPopUpButton(frame: NSRect(x: 0, y: 0, width: 140, height: 26), pullsDown: false)
+        popup.addItems(withTitles: distances.map { Self.format(meters: $0) })
+        // Best accuracy comes from measuring near where it matters: the lock distance.
+        let preferred = distances.min { abs($0 - max(2, settings.lockDistance)) < abs($1 - max(2, settings.lockDistance)) } ?? 3
+        popup.selectItem(at: distances.firstIndex(of: preferred) ?? 1)
+
+        let alert = NSAlert()
+        alert.messageText = "Step 2 of 2 — farther away"
+        alert.informativeText = String(format: """
+        1 m measured: %.0f dBm.
+
+        Now move your iPhone farther away, ideally about your lock distance (%@). \
+        Pick how far it is, keep it still, and measure.
+        """, nearRSSI, Self.format(meters: settings.lockDistance))
+        alert.accessoryView = popup
+        alert.addButton(withTitle: "Measure")
+        alert.addButton(withTitle: "Use 1 m Only")
+        alert.addButton(withTitle: "Cancel")
+
+        switch runModal(alert) {
+        case .alertFirstButtonReturn:
+            let farDistance = distances[max(0, popup.indexOfSelectedItem)]
+            measureStep { [weak self] far in
+                guard let self else { return }
+                guard let far else { return self.finishCalibration(nil) }
+                self.reviewCalibration(near: nearRSSI, far: far, farDistance: farDistance)
+            }
+        case .alertSecondButtonReturn:
+            // Single point: new reference, keep the current fade factor.
+            confirmCalibration(TwoPointCalibration.Result(rssiAtOneMeter: nearRSSI,
+                                                          pathLossExponent: settings.pathLossExponent),
+                               twoPoint: false)
+        default:
+            finishCalibration(nil)
+        }
+    }
+
+    private func reviewCalibration(near: Double, far: Double, farDistance: Double) {
+        switch TwoPointCalibration.solve(near: .init(distance: 1, rssi: near), far: .init(distance: farDistance, rssi: far)) {
+        case .success(let result):
+            confirmCalibration(result, twoPoint: true)
+        case .failure(let failure):
+            let alert = NSAlert()
+            alert.alertStyle = .warning
+            alert.messageText = "That measurement doesn't look right"
+            switch failure {
+            case .signalsTooSimilar(let difference):
+                alert.informativeText = String(format: """
+                The signal at %@ (%.0f dBm) was not clearly weaker than at 1 m (%.0f dBm, %.0f dB difference). \
+                Something was probably blocking the phone at 1 m, or reflecting the signal farther away. \
+                Check nothing is in the way, and try the far point again.
+                """, Self.format(meters: farDistance), far, near, difference)
+            case .invalidDistances:
+                alert.informativeText = "The distances weren't valid. Try again."
+            }
+            alert.addButton(withTitle: "Try Again")
+            alert.addButton(withTitle: "Use 1 m Only")
+            alert.addButton(withTitle: "Cancel")
+            switch runModal(alert) {
+            case .alertFirstButtonReturn:
+                calibrateSecondPoint(nearRSSI: near)
+            case .alertSecondButtonReturn:
+                confirmCalibration(TwoPointCalibration.Result(rssiAtOneMeter: near,
+                                                              pathLossExponent: settings.pathLossExponent),
+                                   twoPoint: false)
+            default:
+                finishCalibration(nil)
+            }
+        }
+    }
+
+    private func confirmCalibration(_ result: TwoPointCalibration.Result, twoPoint: Bool) {
+        let lockRSSI = TwoPointCalibration.expectedRSSI(at: settings.lockDistance, rssiAtOneMeter: result.rssiAtOneMeter,
+                                                        pathLossExponent: result.pathLossExponent)
+        var lines = [String(format: "At 1 m: %.0f dBm", result.rssiAtOneMeter)]
+        if twoPoint {
+            let feel = result.pathLossExponent > 2.8 ? "faster than in open space (walls, furniture)"
+                : result.pathLossExponent < 2.2 ? "slowly (open space)" : "at a typical indoor rate"
+            lines.append(String(format: "Fade factor n = %.2f: the signal fades %@", result.pathLossExponent, feel))
+            if result.wasClamped {
+                lines.append("The measured fade was unusually steep or flat and was limited to a realistic value. Recalibrating may give a better result.")
+            }
+        } else {
+            lines.append(String(format: "Fade factor n = %.2f (unchanged)", result.pathLossExponent))
+        }
+        lines.append(String(format: "Your lock distance (%@) now means a signal weaker than about %.0f dBm.",
+                            Self.format(meters: settings.lockDistance), lockRSSI))
+
+        let alert = NSAlert()
+        alert.messageText = "Save calibration?"
+        alert.informativeText = lines.joined(separator: "\n\n")
+        alert.addButton(withTitle: "Save")
+        alert.addButton(withTitle: "Cancel")
+        finishCalibration(runModal(alert) == .alertFirstButtonReturn ? result : nil)
+    }
+
+    private func finishCalibration(_ result: TwoPointCalibration.Result?) {
+        engine.endCalibration(saving: result)
         refresh()
+    }
+
+    /// Measures for 8 s and returns the median RSSI, or nil after telling the
+    /// user why there wasn't enough signal.
+    private func measureStep(_ completion: @escaping (Double?) -> Void) {
+        refresh()
+        engine.measure { [weak self] samples in
+            guard let self else { return }
+            if samples.count >= 4, let median = DistanceEstimator.median(samples.map { Double($0) }) {
+                completion(median)
+                return
+            }
+            let alert = NSAlert()
+            alert.alertStyle = .warning
+            alert.messageText = "Not enough signal"
+            alert.informativeText = "Only \(samples.count) readings came in. Make sure the right iPhone is selected, Bluetooth is on and the phone is unlocked, then calibrate again."
+            self.runModal(alert)
+            completion(nil)
+        }
     }
 
     @objc private func toggleAutoUnlock() {
