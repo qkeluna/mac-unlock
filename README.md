@@ -51,6 +51,18 @@ If you'd rather make the certificate by hand: **Keychain Access › Certificate 
    - Click **Test Unlock (locks for 6 s)**. It locks the Mac, waits, and unlocks it, then shows the result under *Last unlock* in the menu.
 6. Optional: turn on **Launch at Login**. This works only when the app is in /Applications.
 
+## Settings window
+
+**Settings…** (⌘, while the menu is open) opens a window with everything from the menu plus a **live signal graph**:
+
+- The last 60 seconds, one line per device, smoothed over 2.5 s. Switch between **Distance** (meters) and **Signal** (dBm).
+- Dashed lines show where the Mac locks (red) and where you count as back (green). Drag the **Lock when farther than** slider and watch the red line move against your real signal. That's the easiest way to pick a distance that doesn't trigger while you sit at the desk.
+- A gap in a line means that device sent nothing for a while.
+- Each device row shows its distance, signal, connection, and whether it's calibrated, with **Calibrate…** and **Remove** buttons.
+- Recent Activity is listed at the bottom.
+
+The window's views are created when it opens and released when it closes, so it costs nothing while closed.
+
 ## Several devices
 
 You can tick up to 3 devices in the device menu, for example your iPhone **and** your Apple Watch:
@@ -91,7 +103,7 @@ Safety rules:
 ## Tuning tips
 
 - RSSI distance is an *estimate*, typically ±1 m indoors. Your body between the phone and the Mac can cost 5–10 dB. For a reliable lock when you walk away, use **2–3 m** with a **5–10 s delay**.
-- If it locks while you're sitting at the desk, increase the distance or the delay, or recalibrate.
+- If it locks while you're sitting at the desk, open **Settings…** and watch the graph while you work: if your line touches the red one, increase the distance or the delay, or recalibrate.
 - If it takes too long to lock, shorten the delay or the **When Signal Is Lost** timeout.
 
 ## Troubleshooting

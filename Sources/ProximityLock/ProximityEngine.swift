@@ -60,6 +60,14 @@ final class ProximityEngine: BluetoothMonitorDelegate {
     }
 
     private var tracks: [UUID: Track] = [:]
+
+    /// Recent readings for the settings window's live graph (the graph shows 60 s).
+    private(set) var history = SignalHistory(duration: 65)
+
+    /// The settings window is showing the live graph: tick every second.
+    var isGraphVisible = false {
+        didSet { if oldValue != isGraphVisible { updateActivityLevel() } }
+    }
     private let returnWindow: TimeInterval = 2.5
 
     private var policy = ProximityPolicy()
@@ -147,7 +155,7 @@ final class ProximityEngine: BluetoothMonitorDelegate {
     private func updateActivityLevel() {
         let monitoring = isMonitoring
         // The device picker shows live signal bars, so it also gets 1 s updates.
-        let interval: TimeInterval = (monitoring || bluetooth.isPickerOpen) ? 1 : 5
+        let interval: TimeInterval = (monitoring || bluetooth.isPickerOpen || isGraphVisible) ? 1 : 5
         if timer?.timeInterval != interval {
             timer?.invalidate()
             let timer = Timer(timeInterval: interval, repeats: true) { [weak self] _ in self?.tick() }
@@ -215,6 +223,11 @@ final class ProximityEngine: BluetoothMonitorDelegate {
         return true
     }
 
+    func removeDevice(_ id: UUID) {
+        guard isChosen(id) else { return }
+        toggleDevice(id, name: nil)
+    }
+
     func removeAllDevices() {
         setDevices([])
     }
@@ -231,6 +244,7 @@ final class ProximityEngine: BluetoothMonitorDelegate {
     /// Matches `tracks` and the Bluetooth targets to the saved device list.
     private func syncDevices() {
         let ids = settings.deviceIDs
+        for id in tracks.keys where !ids.contains(id) { history.removeAll(device: id) }
         tracks = tracks.filter { ids.contains($0.key) }
         for id in ids where tracks[id] == nil {
             tracks[id] = Track(knownName: settings.deviceName(for: id))
@@ -418,6 +432,7 @@ final class ProximityEngine: BluetoothMonitorDelegate {
         defer { onUpdate?() }
         bluetooth.poll()
         let now = Date()
+        recordHistory(now: now)
         guard settings.enabled, bluetooth.state == .poweredOn,
               sessionActive, now >= graceUntil, !isCalibrating else { return }
 
@@ -473,6 +488,17 @@ final class ProximityEngine: BluetoothMonitorDelegate {
         // failed first attempt, e.g. keystrokes lost while the display was waking,
         // gets one more try while you're standing at the Mac.
         if policy.zone == .near { tryAutoUnlock(now: now) }
+    }
+
+    /// One point per device for the live graph. The short (2.5 s) window is
+    /// what notices you're back and gathers "away" evidence, and it's the
+    /// liveliest view of the signal.
+    private func recordHistory(now: Date) {
+        for (id, track) in tracks {
+            let rssi = track.estimator.smoothedRSSI(now: now, within: returnWindow)
+            history.record(SignalHistory.Point(date: now, device: id, rssi: rssi,
+                                               distance: rssi.map { distance(forRSSI: $0, device: id) }))
+        }
     }
 
     /// The device that is nearest right now, for the activity log.

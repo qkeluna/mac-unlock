@@ -37,6 +37,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let passwordItem = NSMenuItem(title: "Set Login Password…", action: #selector(setPassword), keyEquivalent: "")
     private let loginItem = NSMenuItem(title: "Launch at Login", action: #selector(toggleLaunchAtLogin), keyEquivalent: "")
 
+    /// Created the first time Settings… is opened.
+    private lazy var settingsWindow = SettingsWindowController(model: SettingsModel(
+        settings: settings,
+        engine: engine,
+        actions: SettingsActions(
+            toggleAutoUnlock: { [weak self] in self?.toggleAutoUnlock() },
+            setPassword: { [weak self] in self?.setPassword() },
+            testUnlock: { [weak self] in self?.testUnlock() },
+            calibrate: { [weak self] id in self?.startCalibration(of: id) },
+            toggleLaunchAtLogin: { [weak self] in self?.toggleLaunchAtLogin() },
+            openAccessibility: { [weak self] in self?.openAccessibility() })))
+    private var settingsWindowCreated = false
+
     // MARK: - Lifecycle
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -87,7 +100,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(deviceItem)
 
         let distanceItem = NSMenuItem(title: "Lock When Farther Than", action: nil, keyEquivalent: "")
-        for meters in [1.0, 1.5, 2.0, 3.0, 4.0, 5.0] {
+        for meters in [1.0, 1.5, 2.0, 2.5, 3.0, 3.5, 4.0, 4.5, 5.0] {
             let item = NSMenuItem(title: Self.format(meters: meters), action: #selector(selectDistance(_:)), keyEquivalent: "")
             item.target = self
             item.representedObject = meters
@@ -155,6 +168,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(lockItem)
         loginItem.target = self
         menu.addItem(loginItem)
+        let settingsItem = NSMenuItem(title: "Settings…", action: #selector(openSettings), keyEquivalent: ",")
+        settingsItem.target = self
+        menu.addItem(settingsItem)
         menu.addItem(.separator())
         menu.addItem(NSMenuItem(title: "Quit ProximityLock", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
     }
@@ -199,6 +215,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             button.toolTip = nil
             let label = "ProximityLock, \(header)"
             if button.accessibilityLabel() != label { button.setAccessibilityLabel(label) }
+        }
+
+        if settingsWindowCreated, settingsWindow.isVisible {
+            settingsWindow.model.refresh(headline: header, warning: currentWarning())
         }
 
         // The menu's contents are only rebuilt while you can see them.
@@ -423,6 +443,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         engine.settingsChanged()
     }
 
+    @objc private func openSettings() {
+        settingsWindowCreated = true
+        settingsWindow.show(headline: describe(engine.status).text, warning: currentWarning())
+    }
+
     @objc private func lockNow() {
         engine.lockNow()
     }
@@ -452,7 +477,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// the whole wizard so carrying the device away doesn't lock the Mac.
     /// Each device is calibrated on its own.
     @objc private func calibrate() {
-        let ids = settings.deviceIDs
+        startCalibration(of: nil)
+    }
+
+    /// `device`: calibrate this one without asking (from the settings window).
+    private func startCalibration(of device: UUID?) {
+        guard !engine.isCalibrating else { return }
+        let ids = device.map { [$0] } ?? settings.deviceIDs
         guard let first = ids.first else { return }
 
         let alert = NSAlert()
