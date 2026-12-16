@@ -17,13 +17,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     // Items that change while the menu is open.
     private let headerItem = NSMenuItem()
-    private let detailItem = NSMenuItem()
+    /// One line per chosen device (up to `Settings.maxDevices`).
+    private let detailItems = (0..<Settings.maxDevices).map { _ in NSMenuItem() }
     private let warningItem = NSMenuItem()
     private let fixPermissionItem = NSMenuItem(title: "Open Accessibility Settings…", action: #selector(openAccessibility), keyEquivalent: "")
     private let lastUnlockItem = NSMenuItem()
     private let testUnlockItem = NSMenuItem(title: "Test Unlock (locks for 6 s)", action: #selector(testUnlock), keyEquivalent: "")
     private let enabledItem = NSMenuItem(title: "Proximity Lock Enabled", action: #selector(toggleEnabled), keyEquivalent: "")
-    private let deviceItem = NSMenuItem(title: "iPhone", action: nil, keyEquivalent: "")
+    private let deviceItem = NSMenuItem(title: "Devices", action: nil, keyEquivalent: "")
     private let distanceMenu = NSMenu()
     private let delayMenu = NSMenu()
     private let signalLossMenu = NSMenu()
@@ -53,7 +54,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         engine.onUpdate = { [weak self] in self?.refresh() }
         refresh()
 
-        if settings.deviceID == nil {
+        if settings.deviceIDs.isEmpty {
             // First run: open the menu so the device picker is one click away.
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in self?.statusItem.button?.performClick(nil) }
         }
@@ -66,10 +67,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.autoenablesItems = false
 
         headerItem.isEnabled = false
-        detailItem.isEnabled = false
         warningItem.isEnabled = false
         menu.addItem(headerItem)
-        menu.addItem(detailItem)
+        for item in detailItems {
+            item.isEnabled = false
+            menu.addItem(item)
+        }
         menu.addItem(warningItem)
         fixPermissionItem.target = self
         menu.addItem(fixPermissionItem)
@@ -203,14 +206,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         headerItem.attributedTitle = NSAttributedString(string: header, attributes: [.font: NSFont.boldSystemFont(ofSize: NSFont.systemFontSize)])
 
-        var detail: [String] = []
-        if s.hasDevice {
-            detail.append(engine.bluetooth.targetName ?? settings.deviceName ?? "Selected device")
-            detail.append(s.isConnected ? "connected" : (s.rssi != nil ? "advertising" : "searching…"))
+        for (index, item) in detailItems.enumerated() {
+            guard index < s.devices.count else { item.isHidden = true; continue }
+            let device = s.devices[index]
+            var detail = [device.name]
+            if s.devices.count > 1 { detail.append(device.distance.map { "~" + Self.format(meters: $0) } ?? "no signal") }
+            detail.append(device.isConnected ? "connected" : (device.rssi != nil ? "advertising" : "searching…"))
+            if let rssi = device.rssi { detail.append("\(Int(rssi.rounded())) dBm") }
+            item.title = detail.joined(separator: " · ")
+            item.isHidden = false
         }
-        if let rssi = s.rssi { detail.append("\(Int(rssi.rounded())) dBm") }
-        detailItem.title = detail.joined(separator: " · ")
-        detailItem.isHidden = detail.isEmpty
 
         let warning = currentWarning()
         warningItem.title = warning.map { "⚠︎ \($0)" } ?? ""
@@ -244,7 +249,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
 
         enabledItem.state = settings.enabled ? .on : .off
-        deviceItem.title = "iPhone: \(settings.deviceName ?? (s.hasDevice ? "Selected" : "Choose…"))"
+        deviceItem.title = s.hasDevice
+            ? "\(s.devices.count == 1 ? "Device" : "Devices"): \(s.devices.map(\.name).joined(separator: ", "))"
+            : "Device: Choose your iPhone…"
         for item in distanceMenu.items { item.state = (item.representedObject as? Double) == settings.lockDistance ? .on : .off }
         for item in delayMenu.items { item.state = (item.representedObject as? Double) == settings.lockDelay ? .on : .off }
         let loss = settings.signalLossTimeout ?? 0
@@ -266,14 +273,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         default: return ("idle", "Starting Bluetooth…")
         }
         if !s.hasDevice { return ("idle", "Choose your iPhone to start") }
+        // One device: "iPhone nearby". Several: name the one that counts.
+        let single = s.devices.count == 1
         if engine.isMeasuring { return ("idle", "Measuring — keep your iPhone still") }
         if engine.isCalibrating { return ("paused", "Calibrating — locking paused") }
         if !s.enabled { return ("paused", "Paused") }
 
         let distance = s.distance.map { "~" + Self.format(meters: $0) } ?? "no signal"
         switch s.zone {
-        case .near: return ("near", "iPhone nearby — \(distance)")
-        case .away: return (s.isLocked ? "locked" : "away", "iPhone away — \(distance)")
+        case .near:
+            let who = single ? "iPhone" : (s.nearest?.name ?? "Device")
+            return ("near", "\(who) nearby — \(distance)")
+        case .away:
+            return (s.isLocked ? "locked" : "away", single ? "iPhone away — \(distance)" : "All devices away — nearest \(distance)")
         case .unknown: return ("idle", "Measuring — \(distance)")
         }
     }
@@ -297,16 +309,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func rebuildDeviceMenu() {
         deviceMenu.removeAllItems()
         let devices = engine.bluetooth.recentDevices(appleOnly: !showAllDevices)
+        let chosen = settings.deviceIDs
+        let full = chosen.count >= Settings.maxDevices
 
         let hint = NSMenuItem(title: "Hold your iPhone next to the Mac — it's usually the top entry", action: nil, keyEquivalent: "")
         hint.isEnabled = false
         deviceMenu.addItem(hint)
+        let multi = NSMenuItem(title: "Pick up to \(Settings.maxDevices) (e.g. iPhone and Apple Watch): you're nearby while any of them is", action: nil, keyEquivalent: "")
+        multi.isEnabled = false
+        deviceMenu.addItem(multi)
         deviceMenu.addItem(.separator())
 
-        if let id = settings.deviceID, !devices.contains(where: { $0.id == id }) {
-            let item = NSMenuItem(title: "\(settings.deviceName ?? "Selected device") — out of range", action: nil, keyEquivalent: "")
+        // Chosen devices that aren't advertising right now, so they can still be removed.
+        for id in chosen where !devices.contains(where: { $0.id == id }) {
+            let item = NSMenuItem(title: "\(engine.name(for: id)) — not in range", action: #selector(toggleDevice(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = id
             item.state = .on
-            item.isEnabled = false
             deviceMenu.addItem(item)
         }
 
@@ -317,10 +336,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
 
         for device in devices.prefix(25) {
-            let item = NSMenuItem(title: "\(device.displayName)   \(device.rssi) dBm", action: #selector(selectDevice(_:)), keyEquivalent: "")
+            let isChosen = chosen.contains(device.id)
+            let item = NSMenuItem(title: "\(device.displayName)   \(device.rssi) dBm", action: #selector(toggleDevice(_:)), keyEquivalent: "")
             item.target = self
             item.representedObject = device.id
-            item.state = device.id == settings.deviceID ? .on : .off
+            item.state = isChosen ? .on : .off
+            item.isEnabled = isChosen || !full
             item.image = NSImage(systemSymbolName: Self.signalSymbol(rssi: device.rssi), accessibilityDescription: nil)
             deviceMenu.addItem(item)
         }
@@ -330,8 +351,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         all.target = self
         all.state = showAllDevices ? .on : .off
         deviceMenu.addItem(all)
-        if settings.deviceID != nil {
-            let forget = NSMenuItem(title: "Forget Device", action: #selector(forgetDevice), keyEquivalent: "")
+        if !chosen.isEmpty {
+            let forget = NSMenuItem(title: chosen.count == 1 ? "Forget Device" : "Forget All Devices",
+                                    action: #selector(forgetDevices), keyEquivalent: "")
             forget.target = self
             deviceMenu.addItem(forget)
         }
@@ -368,14 +390,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         engine.settingsChanged()
     }
 
-    @objc private func selectDevice(_ sender: NSMenuItem) {
-        guard let id = sender.representedObject as? UUID,
-              let device = engine.bluetooth.devices[id] else { return }
-        engine.selectDevice(device)
+    @objc private func toggleDevice(_ sender: NSMenuItem) {
+        guard let id = sender.representedObject as? UUID else { return }
+        engine.toggleDevice(id, name: engine.bluetooth.devices[id]?.name)
+        if deviceMenuOpen { rebuildDeviceMenu() }
     }
 
-    @objc private func forgetDevice() {
-        engine.selectDevice(nil)
+    @objc private func forgetDevices() {
+        engine.removeAllDevices()
     }
 
     @objc private func toggleShowAll() {
@@ -427,20 +449,37 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     // MARK: - Calibration wizard
 
     /// Two steps: 1 m, then a second, farther distance. Locking is paused for
-    /// the whole wizard so carrying the phone away doesn't lock the Mac.
+    /// the whole wizard so carrying the device away doesn't lock the Mac.
+    /// Each device is calibrated on its own.
     @objc private func calibrate() {
+        let ids = settings.deviceIDs
+        guard let first = ids.first else { return }
+
         let alert = NSAlert()
         alert.messageText = "Calibrate distance — step 1 of 2"
-        alert.informativeText = """
-        Put your iPhone 1 meter (about 3 ft) from your Mac, with nothing in between. \
+        var popup: NSPopUpButton?
+        if ids.count > 1 {
+            // Several devices: choose one, preferring one that was never calibrated.
+            let p = NSPopUpButton(frame: NSRect(x: 0, y: 0, width: 260, height: 26), pullsDown: false)
+            p.addItems(withTitles: ids.map { engine.name(for: $0) + (settings.isCalibrated($0) ? "" : " (not calibrated)") })
+            p.selectItem(at: ids.firstIndex { !settings.isCalibrated($0) } ?? 0)
+            alert.accessoryView = p
+            popup = p
+        }
+        let intro = ids.count > 1 ? "Choose the device to calibrate. Each one is calibrated separately.\n\n" : ""
+        alert.informativeText = intro + """
+        Put the device 1 meter (about 3 ft) from your Mac, with nothing in between. \
         Keep it still while measuring (8 seconds).
 
         Locking is paused until calibration is finished.
         """
         alert.addButton(withTitle: "Measure at 1 m")
         alert.addButton(withTitle: "Cancel")
-        engine.beginCalibration()
+        engine.beginCalibration(of: first)
         guard runModal(alert) == .alertFirstButtonReturn else { return finishCalibration(nil) }
+        if let popup, ids.indices.contains(popup.indexOfSelectedItem) {
+            engine.beginCalibration(of: ids[popup.indexOfSelectedItem])
+        }
 
         measureStep { [weak self] near in
             guard let self else { return }
@@ -462,9 +501,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         alert.informativeText = String(format: """
         1 m measured: %.0f dBm.
 
-        Now move your iPhone farther away, ideally about your lock distance (%@). \
+        Now move %@ farther away, ideally about your lock distance (%@). \
         Pick how far it is, keep it still, and measure.
-        """, nearRSSI, Self.format(meters: settings.lockDistance))
+        """, nearRSSI, calibratingName, Self.format(meters: settings.lockDistance))
         alert.accessoryView = popup
         alert.addButton(withTitle: "Measure")
         alert.addButton(withTitle: "Use 1 m Only")
@@ -481,7 +520,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         case .alertSecondButtonReturn:
             // Single point: new reference, keep the current fade factor.
             confirmCalibration(TwoPointCalibration.Result(rssiAtOneMeter: nearRSSI,
-                                                          pathLossExponent: settings.pathLossExponent),
+                                                          pathLossExponent: currentExponent),
                                twoPoint: false)
         default:
             finishCalibration(nil)
@@ -514,7 +553,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 calibrateSecondPoint(nearRSSI: near)
             case .alertSecondButtonReturn:
                 confirmCalibration(TwoPointCalibration.Result(rssiAtOneMeter: near,
-                                                              pathLossExponent: settings.pathLossExponent),
+                                                              pathLossExponent: currentExponent),
                                    twoPoint: false)
             default:
                 finishCalibration(nil)
@@ -540,11 +579,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                             Self.format(meters: settings.lockDistance), lockRSSI))
 
         let alert = NSAlert()
-        alert.messageText = "Save calibration?"
+        alert.messageText = "Save calibration for \(calibratingName)?"
         alert.informativeText = lines.joined(separator: "\n\n")
         alert.addButton(withTitle: "Save")
         alert.addButton(withTitle: "Cancel")
         finishCalibration(runModal(alert) == .alertFirstButtonReturn ? result : nil)
+    }
+
+    private var calibratingName: String {
+        engine.calibratingDevice.map { engine.name(for: $0) } ?? "the device"
+    }
+
+    /// Fade factor the device being calibrated uses now, kept by a 1-point calibration.
+    private var currentExponent: Double {
+        engine.calibratingDevice.map { settings.calibration(for: $0).pathLossExponent } ?? settings.pathLossExponent
     }
 
     private func finishCalibration(_ result: TwoPointCalibration.Result?) {
@@ -565,7 +613,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let alert = NSAlert()
             alert.alertStyle = .warning
             alert.messageText = "Not enough signal"
-            alert.informativeText = "Only \(samples.count) readings came in. Make sure the right iPhone is selected, Bluetooth is on and the phone is unlocked, then calibrate again."
+            alert.informativeText = "Only \(samples.count) readings came in from \(self.calibratingName). Make sure it's within reach, Bluetooth is on and the device is unlocked, then calibrate again."
             self.runModal(alert)
             completion(nil)
         }

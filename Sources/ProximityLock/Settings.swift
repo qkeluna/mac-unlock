@@ -7,8 +7,11 @@ final class Settings {
 
     private enum Key {
         static let enabled = "enabled"
-        static let deviceID = "deviceID"
-        static let deviceName = "deviceName"
+        static let deviceID = "deviceID"     // single device, before 1.2
+        static let deviceName = "deviceName" // single device, before 1.2
+        static let deviceIDs = "deviceIDs"
+        static let deviceNames = "deviceNames"
+        static let deviceCalibrations = "deviceCalibrations"
         static let lockDistance = "lockDistance"
         static let lockDelay = "lockDelay"
         static let signalLossTimeout = "signalLossTimeout"
@@ -40,14 +43,63 @@ final class Settings {
         set { defaults.set(newValue, forKey: Key.enabled) }
     }
 
-    var deviceID: UUID? {
-        get { defaults.string(forKey: Key.deviceID).flatMap(UUID.init(uuidString:)) }
-        set { defaults.set(newValue?.uuidString, forKey: Key.deviceID) }
+    /// Most devices you can track at once.
+    static let maxDevices = 3
+
+    /// The devices that count as "you" (iPhone, Apple Watch...), in the order chosen.
+    var deviceIDs: [UUID] {
+        get {
+            if let ids = defaults.stringArray(forKey: Key.deviceIDs) {
+                return ids.compactMap(UUID.init(uuidString:))
+            }
+            // Before 1.2 only one device could be chosen.
+            return defaults.string(forKey: Key.deviceID).flatMap(UUID.init(uuidString:)).map { [$0] } ?? []
+        }
+        set {
+            // Carry over the name a pre-1.2 version saved for its one device.
+            if let legacy = defaults.string(forKey: Key.deviceID).flatMap(UUID.init(uuidString:)) {
+                let name = defaults.string(forKey: Key.deviceName)
+                defaults.removeObject(forKey: Key.deviceID)
+                defaults.removeObject(forKey: Key.deviceName)
+                if deviceName(for: legacy) == nil, let name { setDeviceName(name, for: legacy) }
+            }
+            defaults.set(newValue.prefix(Self.maxDevices).map(\.uuidString), forKey: Key.deviceIDs)
+        }
     }
 
-    var deviceName: String? {
-        get { defaults.string(forKey: Key.deviceName) }
-        set { defaults.set(newValue, forKey: Key.deviceName) }
+    func deviceName(for id: UUID) -> String? {
+        if let name = (defaults.dictionary(forKey: Key.deviceNames) as? [String: String])?[id.uuidString] {
+            return name
+        }
+        // Name saved by a version before 1.2, for its one device.
+        return defaults.string(forKey: Key.deviceID) == id.uuidString ? defaults.string(forKey: Key.deviceName) : nil
+    }
+
+    func setDeviceName(_ name: String?, for id: UUID) {
+        var names = defaults.dictionary(forKey: Key.deviceNames) as? [String: String] ?? [:]
+        names[id.uuidString] = name
+        defaults.set(names, forKey: Key.deviceNames)
+    }
+
+    /// Distance model for one device. Devices differ a lot (a Watch transmits
+    /// much weaker than a phone), so each is calibrated on its own. Devices that
+    /// were never calibrated use the shared `rssiAtOneMeter`/`pathLossExponent`.
+    func calibration(for id: UUID) -> (rssiAtOneMeter: Double, pathLossExponent: Double) {
+        if let values = (defaults.dictionary(forKey: Key.deviceCalibrations) as? [String: [Double]])?[id.uuidString],
+           values.count == 2 {
+            return (values[0], values[1])
+        }
+        return (rssiAtOneMeter, pathLossExponent)
+    }
+
+    func isCalibrated(_ id: UUID) -> Bool {
+        (defaults.dictionary(forKey: Key.deviceCalibrations) as? [String: [Double]])?[id.uuidString] != nil
+    }
+
+    func setCalibration(rssiAtOneMeter: Double, pathLossExponent: Double, for id: UUID) {
+        var all = defaults.dictionary(forKey: Key.deviceCalibrations) as? [String: [Double]] ?? [:]
+        all[id.uuidString] = [rssiAtOneMeter, pathLossExponent]
+        defaults.set(all, forKey: Key.deviceCalibrations)
     }
 
     /// Meters, 1–5.
@@ -73,6 +125,8 @@ final class Settings {
         set { defaults.set(newValue ?? 0, forKey: Key.signalLossTimeout) }
     }
 
+    /// Shared distance model, used by devices without their own calibration
+    /// (and, before 1.2, the calibration of the single device).
     var rssiAtOneMeter: Double {
         get { defaults.double(forKey: Key.rssiAtOneMeter) }
         set { defaults.set(newValue, forKey: Key.rssiAtOneMeter) }
