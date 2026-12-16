@@ -1,6 +1,5 @@
 import AppKit
 import CoreBluetooth
-import OpenDirectory
 import ProximityCore
 import ServiceManagement
 
@@ -29,6 +28,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let delayMenu = NSMenu()
     private let signalLossMenu = NSMenu()
     private let inUseItem = NSMenuItem(title: "Don't Lock While I'm Using the Mac", action: #selector(toggleInUse), keyEquivalent: "")
+    private let screenAwakeItem = NSMenuItem(title: "Don't Lock During Video or Calls", action: #selector(toggleScreenAwake), keyEquivalent: "")
+    private let unlockWindowMenu = NSMenu()
     private let activityMenu = NSMenu()
     private let calibrateItem = NSMenuItem(title: "Calibrate at 1 Meter…", action: #selector(calibrate), keyEquivalent: "")
     private let autoUnlockItem = NSMenuItem(title: "Unlock When I Return", action: #selector(toggleAutoUnlock), keyEquivalent: "")
@@ -43,7 +44,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         statusItem.menu = menu
 
         // Read the password now, while you're at the Mac, so any keychain prompt can be answered.
-        if settings.autoUnlock { engine.unlockPassword = Keychain.password() }
+        if settings.autoUnlock {
+            engine.unlockPassword = Keychain.password()
+            // Catch a changed login password now, not at the lock screen.
+            engine.verifySavedPassword()
+        }
 
         engine.onUpdate = { [weak self] in self?.refresh() }
         refresh()
@@ -110,6 +115,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         inUseItem.target = self
         menu.addItem(inUseItem)
+        screenAwakeItem.target = self
+        menu.addItem(screenAwakeItem)
         calibrateItem.target = self
         menu.addItem(calibrateItem)
         menu.addItem(.separator())
@@ -118,6 +125,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         passwordItem.target = self
         menu.addItem(autoUnlockItem)
         menu.addItem(passwordItem)
+
+        let windowItem = NSMenuItem(title: "Auto-Unlock Only Within", action: nil, keyEquivalent: "")
+        for (title, minutes) in [("5 minutes of locking", 5.0), ("15 minutes of locking", 15.0), ("30 minutes of locking", 30.0),
+                                 ("1 hour of locking", 60.0), ("No limit", 0.0)] {
+            let item = NSMenuItem(title: title, action: #selector(selectUnlockWindow(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = minutes
+            unlockWindowMenu.addItem(item)
+        }
+        windowItem.submenu = unlockWindowMenu
+        menu.addItem(windowItem)
         testUnlockItem.target = self
         menu.addItem(testUnlockItem)
         lastUnlockItem.isEnabled = false
@@ -208,6 +226,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         testUnlockItem.isEnabled = settings.autoUnlock
         inUseItem.state = settings.dontLockWhileInUse ? .on : .off
+        screenAwakeItem.state = settings.dontLockWhileScreenKeptAwake ? .on : .off
+        let window = settings.unlockWindowMinutes ?? 0
+        for item in unlockWindowMenu.items { item.state = (item.representedObject as? Double) == window ? .on : .off }
 
         activityMenu.removeAllItems()
         if engine.activity.isEmpty {
@@ -264,6 +285,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             if !ScreenController.canPostKeyboardEvents {
                 return "Unlock needs Accessibility permission (re-add the app after a rebuild)"
             }
+            if engine.passwordRejected { return "Saved password no longer works: set it again below" }
             if engine.unlockPassword == nil { return "Unlock needs your login password" }
         }
         return nil
@@ -323,6 +345,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     // MARK: - Actions
+
+    @objc private func toggleScreenAwake() {
+        settings.dontLockWhileScreenKeptAwake.toggle()
+        engine.settingsChanged()
+    }
+
+    @objc private func selectUnlockWindow(_ sender: NSMenuItem) {
+        guard let minutes = sender.representedObject as? Double else { return }
+        settings.unlockWindowMinutes = minutes > 0 ? minutes : nil
+        engine.settingsChanged()
+    }
 
     @objc private func toggleInUse() {
         settings.dontLockWhileInUse.toggle()
@@ -437,7 +470,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         warning.addButton(withTitle: "Cancel")
         guard runModal(warning) == .alertFirstButtonReturn else { return }
 
-        if engine.unlockPassword == nil { engine.unlockPassword = Keychain.password() }
+        // Reuse the saved password only if it still matches the account.
+        if engine.unlockPassword == nil, let saved = Keychain.password(), ScreenController.verifyLoginPassword(saved) {
+            engine.passwordUpdated(saved)
+        }
         if engine.unlockPassword == nil, !promptForPassword() { return }
 
         settings.autoUnlock = true
@@ -484,7 +520,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             guard runModal(alert) == .alertFirstButtonReturn else { return false }
 
             let password = field.stringValue
-            guard Self.verifyLoginPassword(password) else {
+            guard ScreenController.verifyLoginPassword(password) else {
                 let wrong = NSAlert()
                 wrong.messageText = "That password didn't work"
                 wrong.informativeText = "Enter the password you use to log in to this Mac."
@@ -498,20 +534,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 runModal(failed)
                 return false
             }
-            engine.unlockPassword = password
+            engine.passwordUpdated(password)
             return true
-        }
-    }
-
-    private static func verifyLoginPassword(_ password: String) -> Bool {
-        guard !password.isEmpty else { return false }
-        do {
-            let node = try ODNode(session: ODSession.default(), type: ODNodeType(kODNodeTypeAuthentication))
-            let record = try node.record(withRecordType: kODRecordTypeUsers, name: NSUserName(), attributes: nil)
-            try record.verifyPassword(password)
-            return true
-        } catch {
-            return false
         }
     }
 

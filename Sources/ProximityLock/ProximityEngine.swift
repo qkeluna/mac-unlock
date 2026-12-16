@@ -44,17 +44,16 @@ final class ProximityEngine: BluetoothMonitorDelegate {
     private var timer: Timer?
     private var appNapActivity: NSObjectProtocol?
 
-    /// Only auto-unlock a lock that we caused; manual locks stay locked.
-    /// Set only when the screen actually locks right after we asked it to, so a
-    /// failed proximity lock can never "adopt" a later idle or manual lock.
-    private(set) var lockedByUs = false
-    private var proximityLockRequestedAt: Date?
+    /// Every rule for whether an auto-unlock may happen (our own lock, really
+    /// away, within the time window, attempts capped). Unit-tested in ProximityCore.
+    private var gate = AutoUnlockGate()
+    /// Logged once per lock when the gate says no while the phone is back.
+    private var lastGateRefusal: AutoUnlockGate.Decision?
 
-    /// Seconds (ticks) the phone was measured *away* while locked by us. Auto-unlock
-    /// needs a few of them: a lock caused by a brief signal dip, with the phone
-    /// still next to you, is then never undone automatically.
-    private var awayEvidence = 0
-    private let requiredAwayEvidence = 5
+    /// False while another user is in front (Fast User Switching).
+    private var sessionActive = ScreenController.sessionIsOnConsole()
+    /// The saved password failed verification; auto-unlock is off until it's set again.
+    private(set) var passwordRejected = false
 
     /// Seconds of keyboard/mouse inactivity after which you count as "not using the Mac".
     private let inUseThreshold: TimeInterval = 10
@@ -64,11 +63,6 @@ final class ProximityEngine: BluetoothMonitorDelegate {
     /// Cached so the keychain is never read while the Mac is locked.
     var unlockPassword: String?
 
-    /// Unlock attempts since the last lock. Capped so a problem never turns into
-    /// a string of failed password attempts.
-    private var unlockAttempts = 0
-    private let maxUnlockAttempts = 2
-    private var lastUnlockAttempt: Date?
     private(set) var lastUnlock: UnlockReport?
 
     private lazy var knownDeviceName: String? = settings.deviceName
@@ -84,19 +78,27 @@ final class ProximityEngine: BluetoothMonitorDelegate {
         screen.onLockStateChange = { [weak self] locked in
             guard let self else { return }
             if locked {
-                let ours = self.proximityLockRequestedAt.map { Date().timeIntervalSince($0) < 5 } ?? false
-                self.lockedByUs = ours
-                self.proximityLockRequestedAt = nil
+                self.lastGateRefusal = nil
+                let ours = self.gate.screenLocked(at: Date(), config: self.settings.unlockGateConfig)
                 if !ours { self.note("Locked (not by ProximityLock, won't auto-unlock)") }
             } else {
-                self.lockedByUs = false
-                self.unlockAttempts = 0
+                self.gate.screenUnlocked()
                 self.note("Unlocked")
             }
             self.onUpdate?()
         }
 
         let wsnc = NSWorkspace.shared.notificationCenter
+        // Fast User Switching: do nothing while another user is in front.
+        wsnc.addObserver(forName: NSWorkspace.sessionDidResignActiveNotification, object: nil, queue: .main) { [weak self] _ in
+            self?.sessionActive = false
+            self?.note("Paused: another user is using the screen")
+        }
+        wsnc.addObserver(forName: NSWorkspace.sessionDidBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
+            self?.sessionActive = true
+            self?.policy.resetTimers()
+            self?.startGracePeriod(10)
+        }
         wsnc.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
             // Readings from before sleep are stale; give Bluetooth time to reconnect.
             self?.estimator.reset()
@@ -184,17 +186,37 @@ final class ProximityEngine: BluetoothMonitorDelegate {
 
     /// Manual lock from the menu: never auto-unlocked.
     func lockNow() {
-        proximityLockRequestedAt = nil
         screen.lock()
     }
 
     private func lockForProximity(reason: String) {
         note("Locked: \(reason)")
-        proximityLockRequestedAt = Date()
-        unlockAttempts = 0
-        lastUnlockAttempt = nil
-        awayEvidence = 0
+        gate.proximityLockRequested(at: Date())
         screen.lock()
+    }
+
+    /// A password was (re)entered and verified in the menu.
+    func passwordUpdated(_ password: String?) {
+        unlockPassword = password
+        passwordRejected = false
+        onUpdate?()
+    }
+
+    /// Re-checks the saved password against the account (e.g. at launch), so a
+    /// changed login password is caught while you're at the Mac.
+    func verifySavedPassword() {
+        guard let password = unlockPassword else { return }
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            let ok = ScreenController.verifyLoginPassword(password)
+            DispatchQueue.main.async { if !ok { self?.rejectPassword() } }
+        }
+    }
+
+    private func rejectPassword() {
+        unlockPassword = nil
+        passwordRejected = true
+        note("Saved password no longer works; auto-unlock paused until you set it again")
+        onUpdate?()
     }
 
     /// Locks now and tries to unlock after `delay` seconds, regardless of distance.
@@ -207,7 +229,10 @@ final class ProximityEngine: BluetoothMonitorDelegate {
                 self.record(.noPassword)
                 return
             }
-            self.screen.unlock(password: password) { [weak self] outcome in self?.record(outcome) }
+            self.screen.unlock(password: password) { [weak self] outcome in
+                self?.record(outcome)
+                if outcome == .wrongPassword { self?.rejectPassword() }
+            }
         }
     }
 
@@ -283,22 +308,33 @@ final class ProximityEngine: BluetoothMonitorDelegate {
         bluetooth.poll()
         let now = Date()
         guard settings.enabled, settings.deviceID != nil, bluetooth.state == .poweredOn,
-              now >= graceUntil, !isCalibrating else { return }
+              sessionActive, now >= graceUntil, !isCalibrating else { return }
 
         let longDistance = estimator.smoothedRSSI(now: now).map { self.distance(forRSSI: $0) }
         let recentDistance = estimator.smoothedRSSI(now: now, within: returnWindow).map { self.distance(forRSSI: $0) }
         let signalAge = now.timeIntervalSince(lastSignal)
         let config = settings.proximityConfig
-        let inUse = settings.dontLockWhileInUse && !screen.isLocked && Self.secondsSinceUserInput < inUseThreshold
-
-        let action = policy.update(distance: longDistance, recentDistance: recentDistance,
-                                   signalAge: signalAge, now: now, config: config, suppressLock: inUse)
-
-        // Log once per streak when activity prevents a lock.
         let wouldBeFar = (longDistance.map { $0 > config.lockDistance } ?? false)
             || (config.signalLossTimeout.map { signalAge >= $0 } ?? false)
-        if inUse && wouldBeFar && policy.zone != .away {
-            if !lockSuppressedLogged { note("Not locking: Mac in use (iPhone \(Self.format(longDistance)))") }
+
+        // Reasons not to lock even though the phone seems away. The display check
+        // asks IOKit, so it only runs when a lock is actually on the table.
+        var holdReason: String?
+        if !screen.isLocked, wouldBeFar, policy.zone != .away {
+            if settings.dontLockWhileInUse, Self.secondsSinceUserInput < inUseThreshold {
+                holdReason = "Mac in use"
+            } else if settings.dontLockWhileScreenKeptAwake, let app = ScreenController.displayAwakeHolder() {
+                holdReason = "\(app) is keeping the screen awake"
+            }
+        }
+
+        let action = policy.update(distance: longDistance, recentDistance: recentDistance,
+                                   signalAge: signalAge, now: now, config: config,
+                                   suppressLock: holdReason != nil)
+
+        // Log once per streak when something holds off a lock.
+        if let holdReason {
+            if !lockSuppressedLogged { note("Not locking: \(holdReason) (iPhone \(Self.format(longDistance)))") }
             lockSuppressedLogged = true
         } else {
             lockSuppressedLogged = false
@@ -315,8 +351,8 @@ final class ProximityEngine: BluetoothMonitorDelegate {
         // window: the 6 s median lags, and would keep "seeing" you far for a few
         // seconds after a lock caused by a brief dip.
         let farRightNow = recentDistance.map { $0 > config.lockDistance } ?? (signalAge >= 5)
-        if screen.isLocked, lockedByUs, farRightNow {
-            awayEvidence += 1
+        if screen.isLocked, farRightNow {
+            gate.phoneAwayTick()
         }
 
         // Unlocking is level-triggered (not just on the away -> near edge) so a
@@ -326,22 +362,37 @@ final class ProximityEngine: BluetoothMonitorDelegate {
     }
 
     private func tryAutoUnlock(now: Date) {
-        guard settings.autoUnlock, screen.isLocked, lockedByUs, !screen.isUnlocking,
-              awayEvidence >= requiredAwayEvidence,
-              unlockAttempts < maxUnlockAttempts,
-              lastUnlockAttempt.map({ now.timeIntervalSince($0) > 6 }) ?? true else { return }
-        guard let password = unlockPassword else {
-            if lastUnlock?.outcome != .noPassword { record(.noPassword) }
+        guard settings.autoUnlock, screen.isLocked, !screen.isUnlocking else { return }
+        let decision = gate.decide(now: now, config: settings.unlockGateConfig)
+        guard decision == .attempt else {
+            // Explain once per lock why a returning phone didn't unlock the Mac.
+            if decision != lastGateRefusal, decision == .windowExpired || decision == .notAwayLongEnough {
+                note(decision == .windowExpired
+                     ? "iPhone back, but the lock is older than the auto-unlock limit"
+                     : "iPhone back, but it wasn't away long enough to auto-unlock")
+            }
+            lastGateRefusal = decision
             return
         }
-        unlockAttempts += 1
-        lastUnlockAttempt = now
-        note("iPhone back, unlocking (attempt \(unlockAttempts))")
+        guard let password = unlockPassword else {
+            gate.close()
+            record(.noPassword)
+            return
+        }
+        note("iPhone back, unlocking (attempt \(gate.attempts))")
         screen.unlock(password: password) { [weak self] outcome in
             guard let self else { return }
             self.record(outcome)
-            // A missing permission won't fix itself; don't burn the second attempt.
-            if outcome == .noPermission { self.unlockAttempts = self.maxUnlockAttempts }
+            switch outcome {
+            case .wrongPassword:
+                self.gate.close()
+                self.rejectPassword()
+            case .noPermission, .notOnConsole:
+                // Won't fix itself within this lock; don't burn the second attempt.
+                self.gate.close()
+            default:
+                break
+            }
         }
     }
 }

@@ -3,6 +3,7 @@ import ApplicationServices
 import Carbon.HIToolbox
 import CoreGraphics
 import IOKit.pwr_mgt
+import OpenDirectory
 import os
 
 let appLog = Logger(subsystem: "dev.personal.ProximityLock", category: "proximity")
@@ -44,6 +45,51 @@ final class ScreenController {
     static func sessionIsLocked() -> Bool {
         guard let dict = CGSessionCopyCurrentDictionary() as? [String: Any] else { return false }
         return (dict["CGSSessionScreenIsLocked"] as? Bool) ?? false
+    }
+
+    /// Whether this user's session is the one on the screen. With Fast User
+    /// Switching another user can be in front; then ProximityLock must neither
+    /// lock nor type anything.
+    static func sessionIsOnConsole() -> Bool {
+        guard let dict = CGSessionCopyCurrentDictionary() as? [String: Any] else { return false }
+        return (dict["kCGSSessionOnConsoleKey"] as? Bool) ?? false
+    }
+
+    /// The app currently keeping the display awake (video playback, a call, a
+    /// presentation), or nil. Our own process is ignored.
+    static func displayAwakeHolder() -> String? {
+        var byProcess: Unmanaged<CFDictionary>?
+        guard IOPMCopyAssertionsByProcess(&byProcess) == kIOReturnSuccess,
+              let dict = byProcess?.takeRetainedValue() as NSDictionary? else { return nil }
+        let me = getpid()
+        let displayTypes: Set<String> = ["PreventUserIdleDisplaySleep", "NoDisplaySleepAssertion"]
+        for case let (pidNumber as NSNumber, assertions as [[String: Any]]) in dict {
+            let pid = pidNumber.int32Value
+            guard pid != me else { continue }
+            for assertion in assertions {
+                guard let type = assertion["AssertType"] as? String, displayTypes.contains(type) else { continue }
+                return NSRunningApplication(processIdentifier: pid)?.localizedName
+                    ?? (assertion["Process Name"] as? String)
+                    ?? (assertion["AssertName"] as? String)
+                    ?? "an app"
+            }
+        }
+        return nil
+    }
+
+    /// Checks a password against this user's account without touching the lock
+    /// screen. Used before typing, so a changed login password costs one silent
+    /// check instead of failed attempts at the lock screen.
+    static func verifyLoginPassword(_ password: String) -> Bool {
+        guard !password.isEmpty else { return false }
+        do {
+            let node = try ODNode(session: ODSession.default(), type: ODNodeType(kODNodeTypeAuthentication))
+            let record = try node.record(withRecordType: kODRecordTypeUsers, name: NSUserName(), attributes: nil)
+            try record.verifyPassword(password)
+            return true
+        } catch {
+            return false
+        }
     }
 
     // MARK: - Lock
@@ -95,6 +141,8 @@ final class ScreenController {
         case notLocked
         case noPermission
         case noPassword
+        case wrongPassword
+        case notOnConsole
         case stillLocked
         case busy
 
@@ -104,6 +152,8 @@ final class ScreenController {
             case .notLocked: return "Screen was not locked"
             case .noPermission: return "Accessibility permission missing"
             case .noPassword: return "No login password saved"
+            case .wrongPassword: return "Saved password no longer matches your login password"
+            case .notOnConsole: return "Another user is using the screen"
             case .stillLocked: return "Password typed but the Mac stayed locked"
             case .busy: return "Already unlocking"
             }
@@ -119,6 +169,10 @@ final class ScreenController {
             completion(.noPermission)
             return
         }
+        guard Self.sessionIsOnConsole() else {
+            completion(.notOnConsole)
+            return
+        }
         isUnlocking = true
         appLog.info("Unlock: waking display")
         let assertion = Self.declareUserActivity()
@@ -126,7 +180,8 @@ final class ScreenController {
         let strokes = KeyTyper.strokes(for: password)
 
         typingQueue.async { [weak self] in
-            let outcome = Self.performUnlock(strokes: strokes)
+            // Off the main thread: Open Directory can take a moment.
+            let outcome = Self.verifyLoginPassword(password) ? Self.performUnlock(strokes: strokes) : .wrongPassword
             DispatchQueue.main.async {
                 if let assertion { IOPMAssertionRelease(assertion) }
                 self?.isUnlocking = false
@@ -148,13 +203,15 @@ final class ScreenController {
         }
         usleep(700_000)
 
-        // 2. Never type the password anywhere but the lock screen.
+        // 2. Never type the password anywhere but our own, locked session.
+        guard sessionIsOnConsole() else { return .notOnConsole }
         guard sessionIsLocked() else { return .notLocked }
 
         // 3. A modifier-only key press brings up / focuses the password field
         //    without typing anything into it.
         tap(keyCode: CGKeyCode(kVK_Shift))
         usleep(500_000)
+        guard sessionIsOnConsole() else { return .notOnConsole }
         guard sessionIsLocked() else { return .notLocked }
 
         // 4. Clear anything left in the field, then type.
