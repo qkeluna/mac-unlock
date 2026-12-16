@@ -144,7 +144,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if menu === self.menu { mainMenuOpen = true }
         if menu === deviceMenu {
             deviceMenuOpen = true
-            engine.bluetooth.isPickerOpen = true // full scan only while picking
+            engine.setPickerOpen(true) // full scan only while picking
             rebuildDeviceMenu()
         }
         refresh()
@@ -154,7 +154,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if menu === self.menu { mainMenuOpen = false }
         if menu === deviceMenu {
             deviceMenuOpen = false
-            engine.bluetooth.isPickerOpen = false
+            engine.setPickerOpen(false)
         }
     }
 
@@ -171,7 +171,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 button.image = image
                 button.title = image == nil ? "PL" : ""
             }
-            button.toolTip = "ProximityLock — \(header)"
+            let tip = "ProximityLock — \(header)"
+            if button.toolTip != tip { button.toolTip = tip }
         }
 
         // The menu's contents are only rebuilt while you can see them.

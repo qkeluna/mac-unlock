@@ -32,7 +32,9 @@ final class BluetoothMonitor: NSObject, CBCentralManagerDelegate, CBPeripheralDe
 
     private var central: CBCentralManager!
     private var peripheral: CBPeripheral?
-    private var rssiTimer: Timer?
+    /// Scan mode currently running, so it is only restarted when it changes.
+    private var scanningWithDuplicates: Bool?
+    private var scanStartedAt = Date.distantPast
     /// Last successful `readRSSI()` on the connection.
     private var lastPolledRSSI: Date?
 
@@ -45,7 +47,11 @@ final class BluetoothMonitor: NSObject, CBCentralManagerDelegate, CBPeripheralDe
 
     /// Set while the device picker is visible: forces a full scan.
     var isPickerOpen = false {
-        didSet { updateScanning() }
+        didSet {
+            updateScanning()
+            // Free the picker's device list once it's closed.
+            if !isPickerOpen { devices = devices.filter { $0.key == targetID } }
+        }
     }
 
     var state: CBManagerState { central.state }
@@ -76,8 +82,8 @@ final class BluetoothMonitor: NSObject, CBCentralManagerDelegate, CBPeripheralDe
             connectToTarget()
             updateScanning()
         } else {
-            stopPolling()
             peripheral = nil
+            scanningWithDuplicates = nil
         }
         delegate?.bluetoothMonitorDidChangeState(self)
     }
@@ -86,6 +92,11 @@ final class BluetoothMonitor: NSObject, CBCentralManagerDelegate, CBPeripheralDe
                         advertisementData: [String: Any], rssi RSSI: NSNumber) {
         let rssi = RSSI.intValue
         guard rssi < 0, rssi > -127 else { return }
+
+        // Hot path: in a busy place this can fire hundreds of times a second.
+        // Outside the picker only the chosen phone matters, so bail out early.
+        let isTarget = peripheral.identifier == targetID
+        guard isTarget || isPickerOpen else { return }
 
         let manufacturer = (advertisementData[CBAdvertisementDataManufacturerDataKey] as? Data).map { [UInt8]($0) }
         let isApple = (manufacturer?.count ?? 0) >= 2 && manufacturer![0] == 0x4C && manufacturer![1] == 0x00
@@ -99,9 +110,10 @@ final class BluetoothMonitor: NSObject, CBCentralManagerDelegate, CBPeripheralDe
         if let name { device.name = name }
         devices[peripheral.identifier] = device
 
-        if peripheral.identifier == targetID {
+        if isTarget {
             delegate?.bluetoothMonitor(self, didReceiveRSSI: rssi)
             if self.peripheral == nil { connect(peripheral) }
+            if scanningWithDuplicates == false { updateScanning() } // phone is back: get continuous RSSI
         }
 
         if devices.count > 300 { pruneDevices() }
@@ -109,7 +121,8 @@ final class BluetoothMonitor: NSObject, CBCentralManagerDelegate, CBPeripheralDe
 
     func centralManager(_ central: CBCentralManager, didConnect peripheral: CBPeripheral) {
         guard peripheral.identifier == targetID else { return }
-        startPolling()
+        lastPolledRSSI = Date()
+        peripheral.readRSSI()
         updateScanning()
         delegate?.bluetoothMonitorDidChangeState(self)
     }
@@ -125,7 +138,6 @@ final class BluetoothMonitor: NSObject, CBCentralManagerDelegate, CBPeripheralDe
 
     func centralManager(_ central: CBCentralManager, didDisconnectPeripheral peripheral: CBPeripheral, error: Error?) {
         guard peripheral.identifier == targetID else { return }
-        stopPolling()
         // Re-issue a pending connection: it completes whenever the phone is back in range.
         if central.state == .poweredOn { central.connect(peripheral) }
         updateScanning()
@@ -155,25 +167,53 @@ final class BluetoothMonitor: NSObject, CBCentralManagerDelegate, CBPeripheralDe
 
     // MARK: - Private
 
-    /// Scanning with duplicates is the most power-hungry part of BLE. Once the
-    /// phone is connected, RSSI comes from `readRSSI()` and scanning stops.
+    /// Called once a second by the engine (one shared timer instead of two):
+    /// polls RSSI on the live connection and resets a connection that stalled.
+    func poll() {
+        guard central.state == .poweredOn else { return }
+        if let p = peripheral, p.state == .connected {
+            p.readRSSI()
+            if let last = lastPolledRSSI, Date().timeIntervalSince(last) > 12 {
+                appLog.info("RSSI reads stalled, reconnecting")
+                lastPolledRSSI = Date()
+                central.cancelPeripheralConnection(p) // didDisconnect re-issues connect()
+            }
+        }
+        updateScanning()
+    }
+
+    /// Scanning is the most power-hungry part of BLE, and scanning *with
+    /// duplicates* (a callback for every advertisement packet) the most CPU-hungry.
+    /// - Picker open: duplicates, for live signal bars.
+    /// - Connected and RSSI reads working: no scanning at all.
+    /// - Connected but reads stalled, or phone in range but not (yet) connected:
+    ///   duplicates, as the signal source.
+    /// - Phone out of range: plain scan, one callback per device, restarted every
+    ///   30 s so a returning phone is reported again; the pending connection
+    ///   does the rest.
     private func updateScanning() {
         guard central.state == .poweredOn else { return }
-        // Also scan while the connection is "up" but RSSI reads have stalled, so
-        // advertisements keep the signal fresh instead of looking like the phone left.
-        let wanted = isPickerOpen || (targetID != nil && (!isConnected || pollingStalled))
-        if wanted, !central.isScanning {
-            central.scanForPeripherals(withServices: nil, options: [CBCentralManagerScanOptionAllowDuplicatesKey: true])
-        } else if !wanted, central.isScanning {
-            central.stopScan()
+        let disconnected = targetID != nil && !isConnected
+        let targetInRange = targetID.flatMap { devices[$0] }.map { Date().timeIntervalSince($0.lastSeen) < 60 } ?? false
+        let wantDuplicates = isPickerOpen || pollingStalled || (disconnected && targetInRange)
+        let wanted = wantDuplicates || disconnected
+        guard wanted else {
+            if central.isScanning { central.stopScan() }
+            scanningWithDuplicates = nil
+            return
         }
+        let plainScanIsOld = !wantDuplicates && Date().timeIntervalSince(scanStartedAt) > 30
+        guard scanningWithDuplicates != wantDuplicates || !central.isScanning || plainScanIsOld else { return }
+        if central.isScanning { central.stopScan() }
+        central.scanForPeripherals(withServices: nil, options: [CBCentralManagerScanOptionAllowDuplicatesKey: wantDuplicates])
+        scanningWithDuplicates = wantDuplicates
+        scanStartedAt = Date()
     }
 
     private func connectToTarget() {
         if let current = peripheral, current.identifier != targetID {
             central.cancelPeripheralConnection(current)
             peripheral = nil
-            stopPolling()
         }
         guard central.state == .poweredOn, let id = targetID, peripheral == nil else { return }
         // Works even when the phone is out of range: the connection stays pending.
@@ -188,34 +228,9 @@ final class BluetoothMonitor: NSObject, CBCentralManagerDelegate, CBPeripheralDe
         central.connect(p, options: nil)
     }
 
-    private func startPolling() {
-        stopPolling()
-        lastPolledRSSI = Date()
-        let timer = Timer(timeInterval: 1.0, repeats: true) { [weak self] _ in
-            guard let self, let p = self.peripheral, p.state == .connected else { return }
-            p.readRSSI()
-            self.updateScanning()
-            // A connection that stopped answering for a while is reset; a fresh
-            // connection usually brings readings back.
-            if let last = self.lastPolledRSSI, Date().timeIntervalSince(last) > 12 {
-                appLog.info("RSSI reads stalled, reconnecting")
-                self.lastPolledRSSI = Date()
-                self.central.cancelPeripheralConnection(p) // didDisconnect re-issues connect()
-            }
-        }
-        RunLoop.main.add(timer, forMode: .common)
-        rssiTimer = timer
-        peripheral?.readRSSI()
-    }
-
     private var pollingStalled: Bool {
         guard isConnected, let last = lastPolledRSSI else { return false }
         return Date().timeIntervalSince(last) > 3
-    }
-
-    private func stopPolling() {
-        rssiTimer?.invalidate()
-        rssiTimer = nil
     }
 
     private func pruneDevices() {

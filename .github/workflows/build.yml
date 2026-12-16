@@ -15,6 +15,8 @@ jobs:
         run: ./scripts/build-app.sh
       - name: Check bundle contents
         run: ls build/ProximityLock.app/Contents/Resources && test -f build/ProximityLock.app/Contents/Resources/menubar-near@2x.png
+      - name: Measure CPU and memory use
+        run: ./scripts/measure-resources.sh 30
       - name: Zip
         run: ditto -c -k --keepParent build/ProximityLock.app build/ProximityLock.zip
       - uses: actions/upload-artifact@v4
