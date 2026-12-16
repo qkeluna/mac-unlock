@@ -31,15 +31,18 @@ public final class DistanceEstimator {
         samples.removeAll()
     }
 
-    /// Median RSSI of the samples in the window, or nil if there are none.
-    public func smoothedRSSI(now: Date = Date()) -> Double? {
+    /// Median RSSI of the samples in the window (or the last `within` seconds
+    /// of it), or nil if there are none.
+    public func smoothedRSSI(now: Date = Date(), within: TimeInterval? = nil) -> Double? {
         prune(now: now)
-        return Self.median(samples.map { Double($0.rssi) })
+        let cutoff = now.addingTimeInterval(-(within ?? window))
+        return Self.median(samples.filter { $0.time >= cutoff }.map { Double($0.rssi) })
     }
 
     /// Estimated distance in meters, or nil if there is no recent signal.
-    public func distance(now: Date = Date(), rssiAtOneMeter: Double, pathLossExponent: Double) -> Double? {
-        guard let rssi = smoothedRSSI(now: now) else { return nil }
+    public func distance(now: Date = Date(), within: TimeInterval? = nil,
+                         rssiAtOneMeter: Double, pathLossExponent: Double) -> Double? {
+        guard let rssi = smoothedRSSI(now: now, within: within) else { return nil }
         return Self.distance(rssi: rssi, rssiAtOneMeter: rssiAtOneMeter, pathLossExponent: pathLossExponent)
     }
 

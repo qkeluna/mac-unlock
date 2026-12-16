@@ -38,7 +38,12 @@ final class BluetoothMonitor: NSObject, CBCentralManagerDelegate, CBPeripheralDe
     private(set) var devices: [UUID: DiscoveredDevice] = [:]
 
     var targetID: UUID? {
-        didSet { if oldValue != targetID { connectToTarget() } }
+        didSet { if oldValue != targetID { connectToTarget(); updateScanning() } }
+    }
+
+    /// Set while the device picker is visible: forces a full scan.
+    var isPickerOpen = false {
+        didSet { updateScanning() }
     }
 
     var state: CBManagerState { central.state }
@@ -66,8 +71,8 @@ final class BluetoothMonitor: NSObject, CBCentralManagerDelegate, CBPeripheralDe
 
     func centralManagerDidUpdateState(_ central: CBCentralManager) {
         if central.state == .poweredOn {
-            central.scanForPeripherals(withServices: nil, options: [CBCentralManagerScanOptionAllowDuplicatesKey: true])
             connectToTarget()
+            updateScanning()
         } else {
             stopPolling()
             peripheral = nil
@@ -103,6 +108,7 @@ final class BluetoothMonitor: NSObject, CBCentralManagerDelegate, CBPeripheralDe
     func centralManager(_ central: CBCentralManager, didConnect peripheral: CBPeripheral) {
         guard peripheral.identifier == targetID else { return }
         startPolling()
+        updateScanning()
         delegate?.bluetoothMonitorDidChangeState(self)
     }
 
@@ -120,6 +126,7 @@ final class BluetoothMonitor: NSObject, CBCentralManagerDelegate, CBPeripheralDe
         stopPolling()
         // Re-issue a pending connection: it completes whenever the phone is back in range.
         if central.state == .poweredOn { central.connect(peripheral) }
+        updateScanning()
         delegate?.bluetoothMonitorDidChangeState(self)
     }
 
@@ -144,6 +151,18 @@ final class BluetoothMonitor: NSObject, CBCentralManagerDelegate, CBPeripheralDe
     }
 
     // MARK: - Private
+
+    /// Scanning with duplicates is the most power-hungry part of BLE. Once the
+    /// phone is connected, RSSI comes from `readRSSI()` and scanning stops.
+    private func updateScanning() {
+        guard central.state == .poweredOn else { return }
+        let wanted = isPickerOpen || (targetID != nil && !isConnected)
+        if wanted, !central.isScanning {
+            central.scanForPeripherals(withServices: nil, options: [CBCentralManagerScanOptionAllowDuplicatesKey: true])
+        } else if !wanted, central.isScanning {
+            central.stopScan()
+        }
+    }
 
     private func connectToTarget() {
         if let current = peripheral, current.identifier != targetID {

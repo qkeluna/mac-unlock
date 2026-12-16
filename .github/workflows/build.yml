@@ -13,6 +13,8 @@ jobs:
         run: swift test
       - name: Build app bundle
         run: ./scripts/build-app.sh
+      - name: Check bundle contents
+        run: ls build/ProximityLock.app/Contents/Resources && test -f build/ProximityLock.app/Contents/Resources/menubar-near@2x.png
       - name: Zip
         run: ditto -c -k --keepParent build/ProximityLock.app build/ProximityLock.zip
       - uses: actions/upload-artifact@v4

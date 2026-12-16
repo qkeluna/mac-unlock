@@ -55,11 +55,17 @@ public struct ProximityPolicy {
 
     /// - Parameters:
     ///   - distance: smoothed distance estimate in meters, nil if no recent samples.
+    ///     Used to decide that you left (conservative, long window).
+    ///   - recentDistance: estimate over a shorter window, used to notice quickly
+    ///     that you came back. Defaults to `distance`.
     ///   - signalAge: seconds since the phone was last heard from.
-    public mutating func update(distance: Double?, signalAge: TimeInterval, now: Date, config: ProximityConfig) -> ProximityAction {
+    public mutating func update(distance: Double?, recentDistance: Double? = nil, signalAge: TimeInterval,
+                                now: Date, config: ProximityConfig) -> ProximityAction {
         let signalLost = config.signalLossTimeout.map { signalAge >= $0 } ?? false
-        let tooFar = distance.map { $0 > config.lockDistance } ?? false
-        let closeEnough = !signalLost && (distance.map { $0 <= config.unlockDistance } ?? false)
+        let returnDistance = recentDistance ?? distance
+        let closeEnough = !signalLost && (returnDistance.map { $0 <= config.unlockDistance } ?? false)
+        // Coming back wins over a stale long-window "too far".
+        let tooFar = !closeEnough && (distance.map { $0 > config.lockDistance } ?? false)
 
         if signalLost || tooFar {
             let since = farSince ?? now

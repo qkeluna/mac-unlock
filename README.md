@@ -19,18 +19,19 @@ No iPhone app is needed. The Mac reads the signal strength (RSSI) your iPhone al
 
 ```bash
 git clone <this repo> && cd mac-unlock
-./scripts/build-app.sh --install     # builds, copies to /Applications, launches
+./scripts/create-signing-identity.sh   # once: stable signature, so permissions survive rebuilds
+./scripts/build-app.sh --install       # builds, copies to /Applications, launches
 ```
 
-A phone icon appears in the menu bar. Each push also runs the GitHub Actions workflow, which runs the tests and uploads a zipped, ad-hoc-signed `ProximityLock.app` as a build artifact.
+The ProximityLock icon appears in the menu bar. Each push also runs the GitHub Actions workflow, which runs the tests and uploads a zipped, ad-hoc-signed `ProximityLock.app` as a build artifact.
 
-### Avoid re-granting permissions after every rebuild (recommended)
+### Why the signing step matters for auto-unlock
 
-macOS ties the Accessibility permission and keychain access to the app's code signature. Ad-hoc signatures change on every build. To keep a stable signature:
+macOS grants the Accessibility permission to one exact code signature. An ad-hoc signature changes with every build. After a rebuild, the switch in System Settings › Privacy & Security › Accessibility still *looks* on, but it no longer applies to the new app, so typing into the lock screen is silently blocked. Locking needs no permission, so it keeps working.
 
-1. Open **Keychain Access › Certificate Assistant › Create a Certificate…**
-2. Name: `ProximityLock Dev`, Identity Type: *Self Signed Root*, Certificate Type: *Code Signing*.
-3. Build with: `SIGN_IDENTITY="ProximityLock Dev" ./scripts/build-app.sh --install`
+`create-signing-identity.sh` creates a self-signed certificate, "ProximityLock Self-Signed", in your login keychain, trusted only by you and only for code signing. `build-app.sh` uses it automatically. After switching to it, remove ProximityLock from the Accessibility list with **–**, add it back from /Applications with **+**, and it then stays granted through future rebuilds.
+
+If you'd rather make the certificate by hand: **Keychain Access › Certificate Assistant › Create a Certificate…**, name *ProximityLock Self-Signed*, Identity Type *Self Signed Root*, Certificate Type *Code Signing*.
 
 ## Setup
 
@@ -41,22 +42,25 @@ macOS ties the Accessibility permission and keychain access to the app's code si
 5. Optional: turn on **Unlock When I Return**:
    - Enter your login password. It is checked against your account and saved in your login keychain.
    - Grant **Accessibility** permission in System Settings › Privacy & Security › Accessibility, so the app can type into the lock screen.
+   - Click **Test Unlock (locks for 6 s)**. It locks the Mac, waits, and unlocks it, then shows the result under *Last unlock* in the menu.
 6. Optional: turn on **Launch at Login**. This works only when the app is in /Applications.
 
 ## How it works
 
 | Piece | What it does |
 | --- | --- |
-| `BluetoothMonitor` | Scans for BLE advertisements and keeps a GATT connection to the chosen phone, reading its RSSI every second. The connection keeps readings flowing even when the phone is locked in your pocket. If the phone goes out of range, a pending connection reconnects automatically when it comes back. |
-| `DistanceEstimator` | Takes the **median** RSSI over a 6-second window to reject spikes, then converts it to meters using the log-distance path-loss model: `d = 10^((RSSI@1m − RSSI) / (10·n))`, with `n = 2.5` for indoors. |
-| `ProximityPolicy` | Locks when the phone stays beyond the lock distance for the lock delay, or when no signal arrives for the signal-lost timeout. It counts the phone as back only inside **60 %** of the lock distance. That gap (hysteresis) stops the Mac flapping between locked and unlocked at the boundary. Actions fire only on transitions, so if you unlock by hand while the phone is away, the Mac isn't re-locked right away. |
-| `ScreenController` | Locks with `SACLockScreenImmediate`, falling back to `pmset displaysleepnow`. It tracks lock state through `com.apple.screenIsLocked` / `screenIsUnlocked`. To unlock, it wakes the display and types the password with `CGEvent`, after checking again that the lock screen is really showing. |
+| `BluetoothMonitor` | Keeps a GATT connection to the chosen phone and reads its RSSI every second, even when the phone is locked in your pocket. It scans for advertisements only while the phone is disconnected or the device picker is open, which saves battery. If the phone goes out of range, a pending connection reconnects automatically when it comes back. |
+| `DistanceEstimator` | Takes the **median** RSSI to reject spikes, then converts it to meters using the log-distance path-loss model: `d = 10^((RSSI@1m − RSSI) / (10·n))`, with `n = 2.5` for indoors. Leaving is judged over a 6 s window, which is conservative. Returning is judged over 2.5 s, so it reacts quickly. |
+| `ProximityPolicy` | Locks when the phone stays beyond the lock distance for the lock delay, or when no signal arrives for the signal-lost timeout. It counts the phone as back inside **70 %** of the lock distance (at least 0.75 m). That gap stops the Mac flapping between locked and unlocked at the boundary. Locking fires only on the near → away transition, so if you unlock by hand while the phone is away, the Mac isn't re-locked right away. |
+| `ScreenController` | Locks with `SACLockScreenImmediate`, falling back to `pmset displaysleepnow`. To unlock, it first waits until the display is actually on, then taps Shift to focus the password field and clears the field. It types the password as real key presses for your current keyboard layout, presses Return, and checks that the Mac unlocked. Before typing, it confirms that the lock screen is really showing. |
+| App Nap | Turned off for this app. A menu bar app has no windows, so macOS would otherwise throttle its timers while the screen is locked, which is exactly when unlocking needs them. |
 
 Safety rules:
 
 - It auto-unlocks **only if ProximityLock caused the lock**. A lock you start yourself (Ctrl-⌘-Q, hot corner, closing the lid) is never undone.
-- One unlock attempt per return, so a wrong password is never retried in a loop.
-- 10–15 second grace period after launch, after wake from sleep, and after changing the device. No decisions are made then, while Bluetooth reconnects.
+- **At most 2 unlock attempts** per lock, 6 s apart. The second attempt covers keystrokes lost while the display wakes, and a problem never turns into a string of failed password attempts.
+- **Lock Now** from the menu is treated as a manual lock and is never auto-unlocked.
+- 10 second grace period after launch, after wake from sleep, and after changing the device. No decisions are made then, while Bluetooth reconnects.
 - If Bluetooth itself is turned off, that is not treated as "phone gone".
 
 ## Tuning tips
@@ -68,7 +72,11 @@ Safety rules:
 ## Troubleshooting
 
 - **The phone doesn't appear or keeps changing identity.** iPhones rotate their Bluetooth address for privacy. The Mac can follow the rotation when the phone is signed in to the same Apple ID, or has been paired with the Mac in Bluetooth settings. Otherwise it can lose track of the phone after about 15 minutes.
-- **The Mac doesn't unlock.** Check the ⚠︎ line in the menu: it shows a missing Accessibility permission or password. After a rebuild with ad-hoc signing, remove ProximityLock from the Accessibility list and add it again.
+- **The Mac doesn't unlock.** Use **Test Unlock** and read the *Last unlock* line in the menu:
+  - *Accessibility permission missing*: remove ProximityLock from Privacy & Security › Accessibility with **–**, then add it back. This happens after any rebuild with an ad-hoc signature; see the signing step above.
+  - *Password typed but the Mac stayed locked*: set the password again with **Change Login Password…**. Also check that the lock screen uses the same keyboard layout as your desktop.
+  - No *Last unlock* line after you come back: the phone wasn't measured as close enough. Recalibrate, or raise the lock distance; you're "back" at 70 % of it.
+  - Logs: `log stream --predicate 'subsystem == "dev.personal.ProximityLock"'`
 - **Keychain prompt on launch.** That happens after a rebuild changes the signature. Click *Always Allow*. The password is read at launch, while you are at the Mac, so the prompt never appears behind the lock screen.
 
 ## Security notes
@@ -86,5 +94,8 @@ swift build                   # debug build (run the .app from build-app.sh for 
 Sources/ProximityCore/    pure logic, unit-tested (DistanceEstimator, ProximityPolicy)
 Sources/ProximityLock/    the app (AppKit menu, CoreBluetooth, lock/unlock, keychain)
 Support/Info.plist        bundle metadata: LSUIElement (no Dock icon), Bluetooth usage string
+Support/AppIcon.icns      app icon; Support/MenuBarIcons/ holds the menu bar template icons
+scripts/make-icons.py     re-renders all icons (pip install pillow)
 scripts/build-app.sh      builds, bundles, signs, and optionally installs the .app
+scripts/create-signing-identity.sh   one-time stable code signing identity
 ```

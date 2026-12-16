@@ -1,7 +1,11 @@
 import AppKit
 import ApplicationServices
+import Carbon.HIToolbox
 import CoreGraphics
 import IOKit.pwr_mgt
+import os
+
+let appLog = Logger(subsystem: "dev.personal.ProximityLock", category: "proximity")
 
 /// Locks the screen, tracks whether it is locked, and (optionally) unlocks it
 /// by typing the stored login password into the lock screen.
@@ -10,9 +14,10 @@ final class ScreenController {
     var onLockStateChange: ((Bool) -> Void)?
 
     private(set) var isLocked: Bool = ScreenController.sessionIsLocked()
+    private(set) var isUnlocking = false
 
     private var observers: [NSObjectProtocol] = []
-    private let typingQueue = DispatchQueue(label: "ProximityLock.typing")
+    private let typingQueue = DispatchQueue(label: "ProximityLock.typing", qos: .userInteractive)
 
     init() {
         let dnc = DistributedNotificationCenter.default()
@@ -31,6 +36,7 @@ final class ScreenController {
     private func setLocked(_ locked: Bool) {
         guard locked != isLocked else { return }
         isLocked = locked
+        appLog.info("Screen \(locked ? "locked" : "unlocked", privacy: .public)")
         onLockStateChange?(locked)
     }
 
@@ -43,67 +49,224 @@ final class ScreenController {
     // MARK: - Lock
 
     func lock() {
-        // Same call used by the "Lock Screen" menu item (Ctrl-Cmd-Q). Private API, fine for personal use.
+        // Same call used by the  › Lock Screen menu item. Private API, fine for personal use.
         typealias LockFn = @convention(c) () -> Int32
         if let handle = dlopen("/System/Library/PrivateFrameworks/login.framework/Versions/Current/login", RTLD_LAZY),
            let symbol = dlsym(handle, "SACLockScreenImmediate") {
+            appLog.info("Locking screen")
             _ = unsafeBitCast(symbol, to: LockFn.self)()
             return
         }
         // Fallback: sleep the display. Locks only if "Require password immediately" is set.
+        appLog.info("SACLockScreenImmediate unavailable, sleeping display instead")
         let task = Process()
         task.executableURL = URL(fileURLWithPath: "/usr/bin/pmset")
         task.arguments = ["displaysleepnow"]
         try? task.run()
     }
 
-    // MARK: - Unlock
+    // MARK: - Permission
 
-    static var hasAccessibilityPermission: Bool { AXIsProcessTrusted() }
+    /// Posting keyboard events requires the Accessibility permission. Note that
+    /// the permission is bound to the app's code signature: after rebuilding with
+    /// a different signature the toggle in System Settings still *looks* on, but
+    /// this returns false until the app is removed from the list and re-added.
+    static var canPostKeyboardEvents: Bool {
+        CGPreflightPostEventAccess() && AXIsProcessTrusted()
+    }
 
     /// Shows the system prompt that sends the user to Privacy & Security › Accessibility.
-    @discardableResult
-    static func requestAccessibilityPermission() -> Bool {
+    static func requestKeyboardPermission() {
         let key = kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String
-        return AXIsProcessTrustedWithOptions([key: true] as CFDictionary)
+        _ = AXIsProcessTrustedWithOptions([key: true] as CFDictionary)
+        _ = CGRequestPostEventAccess()
     }
 
-    /// Wakes the display and types `password` + Return into the lock screen.
-    func unlock(password: String) {
-        guard Self.hasAccessibilityPermission else { return }
-        wakeDisplay()
-        typingQueue.asyncAfter(deadline: .now() + 1.2) {
-            // Never type the password anywhere but the lock screen.
-            guard Self.sessionIsLocked() else { return }
-            Self.type(password)
-            Self.pressKey(36) // Return
+    static func openAccessibilitySettings() {
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
+            NSWorkspace.shared.open(url)
         }
     }
 
-    private func wakeDisplay() {
+    // MARK: - Unlock
+
+    enum UnlockOutcome {
+        case unlocked
+        case notLocked
+        case noPermission
+        case noPassword
+        case stillLocked
+        case busy
+
+        var description: String {
+            switch self {
+            case .unlocked: return "Unlocked"
+            case .notLocked: return "Screen was not locked"
+            case .noPermission: return "Accessibility permission missing"
+            case .noPassword: return "No login password saved"
+            case .stillLocked: return "Password typed but the Mac stayed locked"
+            case .busy: return "Already unlocking"
+            }
+        }
+    }
+
+    /// Wakes the display, focuses the lock screen and types `password` + Return.
+    /// `completion` runs on the main thread.
+    func unlock(password: String, completion: @escaping (UnlockOutcome) -> Void) {
+        guard !isUnlocking else { completion(.busy); return }
+        guard Self.canPostKeyboardEvents else {
+            appLog.error("Unlock skipped: no permission to post keyboard events")
+            completion(.noPermission)
+            return
+        }
+        isUnlocking = true
+        appLog.info("Unlock: waking display")
+        let assertion = Self.declareUserActivity()
+        // Text Input Sources APIs must run on the main thread.
+        let strokes = KeyTyper.strokes(for: password)
+
+        typingQueue.async { [weak self] in
+            let outcome = Self.performUnlock(strokes: strokes)
+            DispatchQueue.main.async {
+                if let assertion { IOPMAssertionRelease(assertion) }
+                self?.isUnlocking = false
+                appLog.info("Unlock finished: \(outcome.description, privacy: .public)")
+                completion(outcome)
+            }
+        }
+    }
+
+    /// Runs on the typing queue.
+    private static func performUnlock(strokes: [KeyTyper.Stroke]) -> UnlockOutcome {
+        // 1. Wait for the display to actually be on: keystrokes sent while it is
+        //    still waking are swallowed.
+        let display = CGMainDisplayID()
+        let deadline = Date().addingTimeInterval(5)
+        while CGDisplayIsAsleep(display) != 0 && Date() < deadline {
+            _ = declareUserActivity().map { IOPMAssertionRelease($0) }
+            usleep(100_000)
+        }
+        usleep(700_000)
+
+        // 2. Never type the password anywhere but the lock screen.
+        guard sessionIsLocked() else { return .notLocked }
+
+        // 3. A modifier-only key press brings up / focuses the password field
+        //    without typing anything into it.
+        tap(keyCode: CGKeyCode(kVK_Shift))
+        usleep(500_000)
+        guard sessionIsLocked() else { return .notLocked }
+
+        // 4. Clear anything left in the field, then type.
+        tap(keyCode: CGKeyCode(kVK_ANSI_A), flags: .maskCommand)
+        tap(keyCode: CGKeyCode(kVK_Delete))
+        usleep(100_000)
+        KeyTyper.post(strokes)
+        usleep(150_000)
+        tap(keyCode: CGKeyCode(kVK_Return))
+
+        // 5. Verify.
+        for _ in 0..<30 {
+            usleep(100_000)
+            if !sessionIsLocked() { return .unlocked }
+        }
+        return .stillLocked
+    }
+
+    private static func declareUserActivity() -> IOPMAssertionID? {
         var assertion: IOPMAssertionID = 0
         let result = IOPMAssertionDeclareUserActivity("ProximityLock unlock" as CFString, kIOPMUserActiveLocal, &assertion)
-        if result == kIOReturnSuccess {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 5) { IOPMAssertionRelease(assertion) }
+        return result == kIOReturnSuccess ? assertion : nil
+    }
+
+    private static func tap(keyCode: CGKeyCode, flags: CGEventFlags = []) {
+        let source = CGEventSource(stateID: .hidSystemState)
+        for down in [true, false] {
+            let event = CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: down)
+            event?.flags = flags
+            event?.post(tap: .cghidEventTap)
+            usleep(12_000)
+        }
+    }
+}
+
+/// Types text as real key presses for the current keyboard layout.
+///
+/// Sending only a Unicode string on a dummy key code is unreliable on the lock
+/// screen (secure input). Instead we look up which physical key (plus Shift /
+/// Option) produces each character, send that key code with the right
+/// modifier flags, *and* attach the Unicode string.
+enum KeyTyper {
+    struct Stroke {
+        let keyCode: CGKeyCode
+        let flags: CGEventFlags
+        let text: [UniChar]
+    }
+
+    /// Main thread only (uses Text Input Sources).
+    static func strokes(for text: String) -> [Stroke] {
+        let map = currentLayoutMap()
+        return text.map { character in
+            let key = map[character]
+            return Stroke(keyCode: key?.keyCode ?? 0, flags: key?.flags ?? [], text: Array(String(character).utf16))
         }
     }
 
-    private static func type(_ text: String) {
+    /// Safe to call from any thread.
+    static func post(_ strokes: [Stroke]) {
         let source = CGEventSource(stateID: .hidSystemState)
-        for unit in text.utf16 {
-            var char = unit
-            for keyDown in [true, false] {
-                let event = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: keyDown)
-                event?.keyboardSetUnicodeString(stringLength: 1, unicodeString: &char)
+        for stroke in strokes {
+            var units = stroke.text
+            for down in [true, false] {
+                let event = CGEvent(keyboardEventSource: source, virtualKey: stroke.keyCode, keyDown: down)
+                event?.flags = stroke.flags
+                event?.keyboardSetUnicodeString(stringLength: units.count, unicodeString: &units)
                 event?.post(tap: .cghidEventTap)
+                usleep(12_000)
             }
-            usleep(15_000)
+            usleep(18_000)
         }
     }
 
-    private static func pressKey(_ keyCode: CGKeyCode) {
-        let source = CGEventSource(stateID: .hidSystemState)
-        CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: true)?.post(tap: .cghidEventTap)
-        CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: false)?.post(tap: .cghidEventTap)
+    /// Character -> key stroke for the active keyboard layout.
+    private static func currentLayoutMap() -> [Character: (keyCode: CGKeyCode, flags: CGEventFlags)] {
+        var map: [Character: (keyCode: CGKeyCode, flags: CGEventFlags)] = [:]
+        func unicodeLayout(_ source: Unmanaged<TISInputSource>?) -> CFData? {
+            guard let source = source?.takeRetainedValue(),
+                  let ptr = TISGetInputSourceProperty(source, kTISPropertyUnicodeKeyLayoutData) else { return nil }
+            return Unmanaged<CFData>.fromOpaque(ptr).takeUnretainedValue()
+        }
+        guard let layoutData = unicodeLayout(TISCopyCurrentKeyboardLayoutInputSource())
+            ?? unicodeLayout(TISCopyCurrentASCIICapableKeyboardLayoutInputSource()) else { return map }
+
+        let modifierSets: [(carbon: Int, flags: CGEventFlags)] = [
+            (0, []),
+            (shiftKey, .maskShift),
+            (optionKey, .maskAlternate),
+            (shiftKey | optionKey, [.maskShift, .maskAlternate]),
+        ]
+        let data = layoutData as Data
+        data.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return }
+            let layout = base.assumingMemoryBound(to: UCKeyboardLayout.self)
+            for (carbon, flags) in modifierSets {
+                for keyCode in 0..<128 {
+                    var deadKeyState: UInt32 = 0
+                    var length = 0
+                    var chars = [UniChar](repeating: 0, count: 4)
+                    let status = UCKeyTranslate(layout, UInt16(keyCode), UInt16(kUCKeyActionDown),
+                                                UInt32((carbon >> 8) & 0xFF), UInt32(LMGetKbdType()),
+                                                OptionBits(kUCKeyTranslateNoDeadKeysMask),
+                                                &deadKeyState, 4, &length, &chars)
+                    guard status == noErr, length > 0,
+                          let character = String(utf16CodeUnits: chars, count: length).first,
+                          map[character] == nil else { continue }
+                    // Skip the keypad so digits come from the main row.
+                    if (65...92).contains(keyCode) { continue }
+                    map[character] = (CGKeyCode(keyCode), flags)
+                }
+            }
+        }
+        return map
     }
 }
