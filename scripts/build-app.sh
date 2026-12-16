@@ -45,10 +45,24 @@ codesign --verify --verbose=1 "$APP"
 
 if [[ "${1:-}" == "--install" ]]; then
   echo "▸ Installing to /Applications…"
-  pkill -x "$APP_NAME" 2>/dev/null || true
+  # Quit the running copy and wait until it has really exited: opening the app
+  # while the old process is still shutting down fails with LaunchServices
+  # error -600 (procNotFound).
+  if pgrep -x "$APP_NAME" >/dev/null; then
+    pkill -x "$APP_NAME" || true
+    for _ in $(seq 1 50); do pgrep -x "$APP_NAME" >/dev/null || break; sleep 0.1; done
+    pkill -9 -x "$APP_NAME" 2>/dev/null || true
+  fi
   rm -rf "/Applications/${APP_NAME}.app"
   cp -R "$APP" /Applications/
-  open "/Applications/${APP_NAME}.app"
+  # Tell LaunchServices about the new bundle before opening it.
+  /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister \
+    -f "/Applications/${APP_NAME}.app" >/dev/null 2>&1 || true
+  for attempt in 1 2 3; do
+    open "/Applications/${APP_NAME}.app" 2>/dev/null && break
+    [[ $attempt == 3 ]] && { echo "⚠︎ Couldn't launch automatically. Run: open /Applications/${APP_NAME}.app"; break; }
+    sleep 1
+  done
 fi
 
 echo "✓ Done: $APP"
