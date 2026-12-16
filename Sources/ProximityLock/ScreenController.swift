@@ -2,6 +2,7 @@ import AppKit
 import ApplicationServices
 import Carbon.HIToolbox
 import CoreGraphics
+import IOKit
 import IOKit.pwr_mgt
 import OpenDirectory
 import os
@@ -57,6 +58,36 @@ final class ScreenController {
 
     /// The app currently keeping the display awake (video playback, a call, a
     /// presentation), or nil. Our own process is ignored.
+    /// Seconds since the last keyboard, mouse or trackpad input.
+    ///
+    /// Two independent sources, and the smaller wins, so a source that can't
+    /// see input (and reports a huge idle time) never makes the Mac look unused:
+    /// - the window server's per-session counter (CGEventSource),
+    /// - the HID system's idle timer (`HIDIdleTime`), which needs no permission.
+    static func secondsSinceUserInput() -> TimeInterval {
+        let session = CGEventSource.secondsSinceLastEventType(.combinedSessionState,
+                                                              eventType: CGEventType(rawValue: ~0)!)
+        guard let hid = hidIdleSeconds() else { return session }
+        return min(session, hid)
+    }
+
+    private static func hidIdleSeconds() -> TimeInterval? {
+        let service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOHIDSystem"))
+        guard service != 0 else { return nil }
+        defer { IOObjectRelease(service) }
+        guard let property = IORegistryEntryCreateCFProperty(service, "HIDIdleTime" as CFString,
+                                                             kCFAllocatorDefault, 0)?.takeRetainedValue() else { return nil }
+        let nanoseconds: UInt64
+        if let number = property as? NSNumber {
+            nanoseconds = number.uint64Value
+        } else if let data = property as? Data, data.count >= 8 {
+            nanoseconds = data.withUnsafeBytes { $0.loadUnaligned(as: UInt64.self) }
+        } else {
+            return nil
+        }
+        return TimeInterval(nanoseconds) / 1_000_000_000
+    }
+
     static func displayAwakeHolder() -> String? {
         var byProcess: Unmanaged<CFDictionary>?
         guard IOPMCopyAssertionsByProcess(&byProcess) == kIOReturnSuccess,
