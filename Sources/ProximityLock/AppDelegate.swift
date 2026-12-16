@@ -1,0 +1,439 @@
+import AppKit
+import CoreBluetooth
+import OpenDirectory
+import ProximityCore
+import ServiceManagement
+
+final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
+    private let settings = Settings()
+    private lazy var engine = ProximityEngine(settings: settings)
+
+    private var statusItem: NSStatusItem!
+    private let menu = NSMenu()
+    private let deviceMenu = NSMenu()
+    private var deviceMenuOpen = false
+    private var showAllDevices = false
+
+    // Items that change while the menu is open.
+    private let headerItem = NSMenuItem()
+    private let detailItem = NSMenuItem()
+    private let warningItem = NSMenuItem()
+    private let enabledItem = NSMenuItem(title: "Proximity Lock Enabled", action: #selector(toggleEnabled), keyEquivalent: "")
+    private let deviceItem = NSMenuItem(title: "iPhone", action: nil, keyEquivalent: "")
+    private let distanceMenu = NSMenu()
+    private let delayMenu = NSMenu()
+    private let signalLossMenu = NSMenu()
+    private let calibrateItem = NSMenuItem(title: "Calibrate at 1 Meter…", action: #selector(calibrate), keyEquivalent: "")
+    private let autoUnlockItem = NSMenuItem(title: "Unlock When I Return", action: #selector(toggleAutoUnlock), keyEquivalent: "")
+    private let passwordItem = NSMenuItem(title: "Set Login Password…", action: #selector(setPassword), keyEquivalent: "")
+    private let loginItem = NSMenuItem(title: "Launch at Login", action: #selector(toggleLaunchAtLogin), keyEquivalent: "")
+
+    // MARK: - Lifecycle
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        buildMenu()
+        statusItem.menu = menu
+
+        // Read the password now, while you're at the Mac, so any keychain prompt can be answered.
+        if settings.autoUnlock { engine.unlockPassword = Keychain.password() }
+
+        engine.onUpdate = { [weak self] in self?.refresh() }
+        refresh()
+
+        if settings.deviceID == nil {
+            // First run: open the menu so the device picker is one click away.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in self?.statusItem.button?.performClick(nil) }
+        }
+    }
+
+    // MARK: - Menu construction
+
+    private func buildMenu() {
+        menu.delegate = self
+        menu.autoenablesItems = false
+
+        headerItem.isEnabled = false
+        detailItem.isEnabled = false
+        warningItem.isEnabled = false
+        menu.addItem(headerItem)
+        menu.addItem(detailItem)
+        menu.addItem(warningItem)
+        menu.addItem(.separator())
+
+        enabledItem.target = self
+        menu.addItem(enabledItem)
+
+        deviceMenu.delegate = self
+        deviceMenu.autoenablesItems = false
+        deviceItem.submenu = deviceMenu
+        menu.addItem(deviceItem)
+
+        let distanceItem = NSMenuItem(title: "Lock When Farther Than", action: nil, keyEquivalent: "")
+        for meters in [1.0, 1.5, 2.0, 3.0, 4.0, 5.0] {
+            let item = NSMenuItem(title: Self.format(meters: meters), action: #selector(selectDistance(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = meters
+            distanceMenu.addItem(item)
+        }
+        distanceItem.submenu = distanceMenu
+        menu.addItem(distanceItem)
+
+        let delayItem = NSMenuItem(title: "Lock Delay", action: nil, keyEquivalent: "")
+        for (title, seconds) in [("Immediately", 0.0), ("3 seconds", 3.0), ("5 seconds", 5.0), ("10 seconds", 10.0), ("30 seconds", 30.0)] {
+            let item = NSMenuItem(title: title, action: #selector(selectDelay(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = seconds
+            delayMenu.addItem(item)
+        }
+        delayItem.submenu = delayMenu
+        menu.addItem(delayItem)
+
+        let lossItem = NSMenuItem(title: "When Signal Is Lost", action: nil, keyEquivalent: "")
+        for (title, seconds) in [("Lock after 15 seconds", 15.0), ("Lock after 30 seconds", 30.0), ("Lock after 1 minute", 60.0), ("Don't lock", 0.0)] {
+            let item = NSMenuItem(title: title, action: #selector(selectSignalLoss(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = seconds
+            signalLossMenu.addItem(item)
+        }
+        lossItem.submenu = signalLossMenu
+        menu.addItem(lossItem)
+
+        calibrateItem.target = self
+        menu.addItem(calibrateItem)
+        menu.addItem(.separator())
+
+        autoUnlockItem.target = self
+        passwordItem.target = self
+        menu.addItem(autoUnlockItem)
+        menu.addItem(passwordItem)
+        menu.addItem(.separator())
+
+        let lockItem = NSMenuItem(title: "Lock Now", action: #selector(lockNow), keyEquivalent: "l")
+        lockItem.target = self
+        menu.addItem(lockItem)
+        loginItem.target = self
+        menu.addItem(loginItem)
+        menu.addItem(.separator())
+        menu.addItem(NSMenuItem(title: "Quit ProximityLock", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
+    }
+
+    // MARK: - NSMenuDelegate
+
+    func menuWillOpen(_ menu: NSMenu) {
+        if menu === deviceMenu { deviceMenuOpen = true; rebuildDeviceMenu() }
+        refresh()
+    }
+
+    func menuDidClose(_ menu: NSMenu) {
+        if menu === deviceMenu { deviceMenuOpen = false }
+    }
+
+    // MARK: - Refresh
+
+    private func refresh() {
+        let s = engine.status
+        let (symbol, header) = describe(s)
+
+        if let button = statusItem?.button {
+            let image = NSImage(systemSymbolName: symbol, accessibilityDescription: header)
+            image?.isTemplate = true
+            button.image = image
+            button.title = image == nil ? "PL" : ""
+            button.toolTip = "ProximityLock — \(header)"
+        }
+
+        headerItem.attributedTitle = NSAttributedString(string: header, attributes: [.font: NSFont.boldSystemFont(ofSize: NSFont.systemFontSize)])
+
+        var detail: [String] = []
+        if s.hasDevice {
+            detail.append(engine.bluetooth.targetName ?? settings.deviceName ?? "Selected device")
+            detail.append(s.isConnected ? "connected" : (s.rssi != nil ? "advertising" : "searching…"))
+        }
+        if let rssi = s.rssi { detail.append("\(Int(rssi.rounded())) dBm") }
+        detailItem.title = detail.joined(separator: " · ")
+        detailItem.isHidden = detail.isEmpty
+
+        let warning = currentWarning()
+        warningItem.title = warning.map { "⚠︎ \($0)" } ?? ""
+        warningItem.isHidden = warning == nil
+
+        enabledItem.state = settings.enabled ? .on : .off
+        deviceItem.title = "iPhone: \(settings.deviceName ?? (s.hasDevice ? "Selected" : "Choose…"))"
+        for item in distanceMenu.items { item.state = (item.representedObject as? Double) == settings.lockDistance ? .on : .off }
+        for item in delayMenu.items { item.state = (item.representedObject as? Double) == settings.lockDelay ? .on : .off }
+        let loss = settings.signalLossTimeout ?? 0
+        for item in signalLossMenu.items { item.state = (item.representedObject as? Double) == loss ? .on : .off }
+        calibrateItem.isEnabled = s.hasDevice && !engine.isCalibrating
+        autoUnlockItem.state = settings.autoUnlock ? .on : .off
+        passwordItem.title = engine.unlockPassword != nil ? "Change Login Password…" : "Set Login Password…"
+        loginItem.state = SMAppService.mainApp.status == .enabled ? .on : .off
+
+        if deviceMenuOpen { rebuildDeviceMenu() }
+    }
+
+    private func describe(_ s: ProximityEngine.Status) -> (symbol: String, text: String) {
+        switch s.bluetoothState {
+        case .poweredOn: break
+        case .unauthorized: return ("exclamationmark.triangle", "Bluetooth access not allowed")
+        case .poweredOff: return ("exclamationmark.triangle", "Bluetooth is off")
+        case .unsupported: return ("exclamationmark.triangle", "Bluetooth LE not supported")
+        default: return ("ellipsis.circle", "Starting Bluetooth…")
+        }
+        if !s.hasDevice { return ("iphone", "Choose your iPhone to start") }
+        if engine.isCalibrating { return ("scope", "Calibrating — keep your iPhone 1 m away") }
+        if !s.enabled { return ("pause.circle", "Paused") }
+
+        let distance = s.distance.map { "~" + Self.format(meters: $0) } ?? "no signal"
+        switch s.zone {
+        case .near: return ("iphone.radiowaves.left.and.right", "iPhone nearby — \(distance)")
+        case .away: return (s.isLocked ? "lock.fill" : "iphone.slash", "iPhone away — \(distance)")
+        case .unknown: return ("iphone", "Measuring — \(distance)")
+        }
+    }
+
+    private func currentWarning() -> String? {
+        if engine.bluetooth.state == .unauthorized {
+            return "Allow Bluetooth in System Settings › Privacy & Security"
+        }
+        if settings.autoUnlock {
+            if !ScreenController.hasAccessibilityPermission { return "Unlock needs Accessibility permission" }
+            if engine.unlockPassword == nil { return "Unlock needs your login password" }
+        }
+        return nil
+    }
+
+    // MARK: - Device picker
+
+    private func rebuildDeviceMenu() {
+        deviceMenu.removeAllItems()
+        let devices = engine.bluetooth.recentDevices(appleOnly: !showAllDevices)
+
+        let hint = NSMenuItem(title: "Unlock your iPhone and hold it next to the Mac.\nIt's usually the strongest signal at the top.", action: nil, keyEquivalent: "")
+        hint.isEnabled = false
+        deviceMenu.addItem(hint)
+        deviceMenu.addItem(.separator())
+
+        if let id = settings.deviceID, !devices.contains(where: { $0.id == id }) {
+            let item = NSMenuItem(title: "\(settings.deviceName ?? "Selected device") — out of range", action: nil, keyEquivalent: "")
+            item.state = .on
+            item.isEnabled = false
+            deviceMenu.addItem(item)
+        }
+
+        if devices.isEmpty {
+            let item = NSMenuItem(title: "Scanning…", action: nil, keyEquivalent: "")
+            item.isEnabled = false
+            deviceMenu.addItem(item)
+        }
+
+        for device in devices.prefix(25) {
+            let item = NSMenuItem(title: "\(device.displayName)   \(device.rssi) dBm", action: #selector(selectDevice(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = device.id
+            item.state = device.id == settings.deviceID ? .on : .off
+            item.image = NSImage(systemSymbolName: Self.signalSymbol(rssi: device.rssi), accessibilityDescription: nil)
+            deviceMenu.addItem(item)
+        }
+
+        deviceMenu.addItem(.separator())
+        let all = NSMenuItem(title: "Show Non-Apple Devices", action: #selector(toggleShowAll), keyEquivalent: "")
+        all.target = self
+        all.state = showAllDevices ? .on : .off
+        deviceMenu.addItem(all)
+        if settings.deviceID != nil {
+            let forget = NSMenuItem(title: "Forget Device", action: #selector(forgetDevice), keyEquivalent: "")
+            forget.target = self
+            deviceMenu.addItem(forget)
+        }
+    }
+
+    private static func signalSymbol(rssi: Int) -> String {
+        switch rssi {
+        case (-60)...: return "cellularbars"
+        case (-75)...: return "chart.bar.fill"
+        default: return "chart.bar"
+        }
+    }
+
+    // MARK: - Actions
+
+    @objc private func toggleEnabled() {
+        settings.enabled.toggle()
+        engine.settingsChanged()
+    }
+
+    @objc private func selectDevice(_ sender: NSMenuItem) {
+        guard let id = sender.representedObject as? UUID,
+              let device = engine.bluetooth.devices[id] else { return }
+        engine.selectDevice(device)
+    }
+
+    @objc private func forgetDevice() {
+        engine.selectDevice(nil)
+    }
+
+    @objc private func toggleShowAll() {
+        showAllDevices.toggle()
+        rebuildDeviceMenu()
+    }
+
+    @objc private func selectDistance(_ sender: NSMenuItem) {
+        guard let meters = sender.representedObject as? Double else { return }
+        settings.lockDistance = meters
+        engine.settingsChanged()
+    }
+
+    @objc private func selectDelay(_ sender: NSMenuItem) {
+        guard let seconds = sender.representedObject as? Double else { return }
+        settings.lockDelay = seconds
+        engine.settingsChanged()
+    }
+
+    @objc private func selectSignalLoss(_ sender: NSMenuItem) {
+        guard let seconds = sender.representedObject as? Double else { return }
+        settings.signalLossTimeout = seconds > 0 ? seconds : nil
+        engine.settingsChanged()
+    }
+
+    @objc private func lockNow() {
+        engine.lockNow()
+    }
+
+    @objc private func calibrate() {
+        let alert = NSAlert()
+        alert.messageText = "Calibrate at 1 meter"
+        alert.informativeText = "Place your iPhone about 1 meter (3 ft) from your Mac, unlocked and screen on, then click Start. Measuring takes 8 seconds.\n\nCurrent reference: \(Int(settings.rssiAtOneMeter)) dBm."
+        alert.addButton(withTitle: "Start")
+        alert.addButton(withTitle: "Cancel")
+        guard runModal(alert) == .alertFirstButtonReturn else { return }
+
+        engine.calibrate { [weak self] median in
+            let done = NSAlert()
+            if let median {
+                done.messageText = "Calibrated"
+                done.informativeText = "Signal at 1 m: \(median) dBm. Distances are now measured relative to this."
+            } else {
+                done.messageText = "No signal received"
+                done.informativeText = "Make sure the right iPhone is selected and its screen is on, then try again."
+                done.alertStyle = .warning
+            }
+            self?.runModal(done)
+        }
+        refresh()
+    }
+
+    @objc private func toggleAutoUnlock() {
+        if settings.autoUnlock {
+            settings.autoUnlock = false
+            engine.unlockPassword = nil
+            refresh()
+            return
+        }
+
+        let warning = NSAlert()
+        warning.messageText = "Unlock automatically when you return?"
+        warning.informativeText = """
+        ProximityLock will type your login password into the lock screen when your iPhone comes back within range. \
+        It only does this after it locked the Mac itself — a lock you start yourself is never undone.
+
+        This requires:
+        • Your login password, stored in your keychain
+        • Accessibility permission (to type into the lock screen)
+
+        Anyone holding your iPhone near your Mac could unlock it. Use at your own risk.
+        """
+        warning.addButton(withTitle: "Continue")
+        warning.addButton(withTitle: "Cancel")
+        guard runModal(warning) == .alertFirstButtonReturn else { return }
+
+        if engine.unlockPassword == nil { engine.unlockPassword = Keychain.password() }
+        if engine.unlockPassword == nil, !promptForPassword() { return }
+
+        settings.autoUnlock = true
+        if !ScreenController.hasAccessibilityPermission {
+            ScreenController.requestAccessibilityPermission()
+        }
+        refresh()
+    }
+
+    @objc private func setPassword() {
+        _ = promptForPassword()
+        refresh()
+    }
+
+    @objc private func toggleLaunchAtLogin() {
+        do {
+            if SMAppService.mainApp.status == .enabled {
+                try SMAppService.mainApp.unregister()
+            } else {
+                try SMAppService.mainApp.register()
+            }
+        } catch {
+            let alert = NSAlert(error: error)
+            alert.informativeText = "Move ProximityLock.app to /Applications and try again.\n\n\(error.localizedDescription)"
+            runModal(alert)
+        }
+        refresh()
+    }
+
+    // MARK: - Password
+
+    /// Returns true if a valid password was saved.
+    private func promptForPassword() -> Bool {
+        while true {
+            let alert = NSAlert()
+            alert.messageText = "Your Mac login password"
+            alert.informativeText = "Used only to unlock this Mac when your iPhone returns. It's checked against your account and saved in your login keychain."
+            let field = NSSecureTextField(frame: NSRect(x: 0, y: 0, width: 260, height: 24))
+            field.placeholderString = "Password for \(NSUserName())"
+            alert.accessoryView = field
+            alert.addButton(withTitle: "Save")
+            alert.addButton(withTitle: "Cancel")
+            alert.window.initialFirstResponder = field
+            guard runModal(alert) == .alertFirstButtonReturn else { return false }
+
+            let password = field.stringValue
+            guard Self.verifyLoginPassword(password) else {
+                let wrong = NSAlert()
+                wrong.messageText = "That password didn't work"
+                wrong.informativeText = "Enter the password you use to log in to this Mac."
+                wrong.alertStyle = .warning
+                runModal(wrong)
+                continue
+            }
+            guard Keychain.setPassword(password) else {
+                let failed = NSAlert()
+                failed.messageText = "Couldn't save to the keychain"
+                runModal(failed)
+                return false
+            }
+            engine.unlockPassword = password
+            return true
+        }
+    }
+
+    private static func verifyLoginPassword(_ password: String) -> Bool {
+        guard !password.isEmpty else { return false }
+        do {
+            let node = try ODNode(session: ODSession.default(), type: ODNodeType(kODNodeTypeAuthentication))
+            let record = try node.record(withRecordType: kODRecordTypeUsers, name: NSUserName(), attributes: nil)
+            try record.verifyPassword(password)
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    // MARK: - Helpers
+
+    @discardableResult
+    private func runModal(_ alert: NSAlert) -> NSApplication.ModalResponse {
+        NSApp.activate(ignoringOtherApps: true)
+        return alert.runModal()
+    }
+
+    private static func format(meters: Double) -> String {
+        meters < 10 && meters != meters.rounded() ? String(format: "%.1f m", meters) : String(format: "%.0f m", meters)
+    }
+}

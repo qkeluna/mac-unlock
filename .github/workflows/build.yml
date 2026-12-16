@@ -1,0 +1,21 @@
+name: Build
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  build:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Test core logic
+        run: swift test
+      - name: Build app bundle
+        run: ./scripts/build-app.sh
+      - name: Zip
+        run: ditto -c -k --keepParent build/ProximityLock.app build/ProximityLock.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ProximityLock
+          path: build/ProximityLock.zip
