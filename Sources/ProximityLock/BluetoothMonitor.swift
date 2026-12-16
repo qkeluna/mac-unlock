@@ -117,7 +117,9 @@ final class BluetoothMonitor: NSObject, CBCentralManagerDelegate, CBPeripheralDe
 
         if isTarget {
             delegate?.bluetoothMonitor(self, didReceiveRSSI: rssi, from: id)
-            if peripherals[id] == nil { connect(peripheral) }
+            // Also covers a device whose pending connection was lost: it's
+            // advertising again, so connect to it.
+            if (peripherals[id]?.state ?? .disconnected) == .disconnected { connect(peripheral) }
             if scanningWithDuplicates == false { updateScanning() } // device is back: get continuous RSSI
         }
 
@@ -137,8 +139,9 @@ final class BluetoothMonitor: NSObject, CBCentralManagerDelegate, CBPeripheralDe
         let id = peripheral.identifier
         guard targetIDs.contains(id) else { return }
         DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in
-            guard let self, self.peripherals[id] === peripheral, self.central.state == .poweredOn else { return }
-            self.central.connect(peripheral)
+            guard let self, self.targetIDs.contains(id), self.central.state == .poweredOn,
+                  (self.peripherals[id]?.state ?? .disconnected) == .disconnected else { return }
+            self.connect(peripheral)
         }
         delegate?.bluetoothMonitorDidChangeState(self)
     }
@@ -146,9 +149,12 @@ final class BluetoothMonitor: NSObject, CBCentralManagerDelegate, CBPeripheralDe
     func centralManager(_ central: CBCentralManager, didDisconnectPeripheral peripheral: CBPeripheral, error: Error?) {
         let id = peripheral.identifier
         lastPolledRSSI[id] = nil
-        guard targetIDs.contains(id), peripherals[id] === peripheral else { return }
+        // Matched by identifier, not by object: CoreBluetooth may hand out a
+        // different CBPeripheral for the same device, and skipping the
+        // reconnect then left the device unheard ("no signal") for good.
+        guard targetIDs.contains(id) else { return }
         // Re-issue a pending connection: it completes whenever the device is back in range.
-        if central.state == .poweredOn { central.connect(peripheral) }
+        if central.state == .poweredOn { connect(peripheral) }
         updateScanning()
         delegate?.bluetoothMonitorDidChangeState(self)
     }
@@ -182,6 +188,12 @@ final class BluetoothMonitor: NSObject, CBCentralManagerDelegate, CBPeripheralDe
     func poll() {
         guard central.state == .poweredOn else { return }
         let now = Date()
+        // Self-healing: a chosen device must always be connected or have a
+        // pending connection. Anything else (a dropped request) is re-issued.
+        for (id, p) in peripherals where p.state == .disconnected && targetIDs.contains(id) {
+            appLog.info("Re-issuing a lost connection request")
+            central.connect(p)
+        }
         for (id, p) in peripherals where p.state == .connected {
             p.readRSSI()
             if let last = lastPolledRSSI[id], now.timeIntervalSince(last) > 12 {

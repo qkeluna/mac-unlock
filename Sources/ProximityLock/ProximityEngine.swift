@@ -88,8 +88,9 @@ final class ProximityEngine: BluetoothMonitorDelegate {
     /// The saved password failed verification; auto-unlock is off until it's set again.
     private(set) var passwordRejected = false
 
-    /// Seconds of keyboard/mouse inactivity after which you count as "not using the Mac".
-    private let inUseThreshold: TimeInterval = 10
+    /// Seconds of keyboard/mouse inactivity after which you count as "not using
+    /// the Mac". Long enough to cover reading or watching without touching anything.
+    private let inUseThreshold: TimeInterval = 30
     private var lockSuppressedLogged = false
 
     private(set) var activity: [ActivityEntry] = []
@@ -455,11 +456,6 @@ final class ProximityEngine: BluetoothMonitorDelegate {
         if activity.count > 15 { activity.removeLast() }
     }
 
-    /// Seconds since the last keyboard, mouse or trackpad input.
-    private static var secondsSinceUserInput: TimeInterval {
-        CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: CGEventType(rawValue: ~0)!)
-    }
-
     private static func format(_ meters: Double?) -> String {
         meters.map { String(format: "~%.1f m", $0) } ?? "no signal"
     }
@@ -485,8 +481,11 @@ final class ProximityEngine: BluetoothMonitorDelegate {
         // Reasons not to lock even though the phone seems away. The display check
         // asks IOKit, so it only runs when a lock is actually on the table.
         var holdReason: String?
+        var idle: TimeInterval?
         if !screen.isLocked, wouldBeFar, policy.zone != .away {
-            if settings.dontLockWhileInUse, Self.secondsSinceUserInput < inUseThreshold {
+            let secondsIdle = ScreenController.secondsSinceUserInput()
+            idle = secondsIdle
+            if settings.dontLockWhileInUse, secondsIdle < inUseThreshold {
                 holdReason = "Mac in use"
             } else if settings.dontLockWhileScreenKeptAwake, let app = ScreenController.displayAwakeHolder() {
                 holdReason = "\(app) is keeping the screen awake"
@@ -507,10 +506,12 @@ final class ProximityEngine: BluetoothMonitorDelegate {
 
         if action == .lock, !screen.isLocked {
             let signalLost = config.signalLossTimeout.map { signalAge >= $0 } ?? false
+            // The idle time goes in the log, to tell "away" from "sitting still".
+            let idleText = idle.map { ", no input for \(Int($0)) s" } ?? ""
             lockForProximity(
-                reason: signalLost
+                reason: (signalLost
                     ? "no signal for \(Int(signalAge)) s"
-                    : "\(proximityText(longDistance)) (limit \(String(format: "%.1f", config.lockDistance)) m)",
+                    : "\(proximityText(longDistance)) (limit \(String(format: "%.1f", config.lockDistance)) m)") + idleText,
                 notice: lockNotice(signalLost: signalLost, signalAge: signalAge,
                                    distance: longDistance, limit: config.lockDistance))
         }

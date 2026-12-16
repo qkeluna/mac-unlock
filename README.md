@@ -90,7 +90,7 @@ Safety rules:
 
 - It auto-unlocks **only if ProximityLock caused the lock**. A lock you start yourself (Ctrl-⌘-Q, hot corner, closing the lid) is never undone.
 - **It only unlocks after you were really gone.** While locked, the phone has to be measured away for at least 5 s. A lock caused by a brief signal dip, with the phone still next to you, stays locked until you unlock it yourself.
-- **It never locks while you're using the Mac.** Any keyboard, mouse or trackpad input in the last 10 s holds off locking, whatever the Bluetooth signal says. You can turn this off with **Don't Lock While I'm Using the Mac**.
+- **It never locks while you're using the Mac.** Any keyboard, mouse or trackpad input in the last 30 s holds off locking, whatever the Bluetooth signal says, so reading or watching counts as using it. The idle time is read from two independent system sources. The flip side: after you walk away, the Mac locks about 30 s after your last input at the earliest. You can turn this off with **Don't Lock While I'm Using the Mac**.
 - It counts a lock as its own only if the screen locks within 5 s of its request. A lock from idle, the screensaver or the lid is never auto-unlocked.
 - **Auto-unlock has a time limit.** By default only locks less than 30 minutes old are auto-unlocked; older ones need your password or Touch ID. This limits what a stolen or forgotten phone can do later. Change it under **Auto-Unlock Only Within**.
 - **A changed login password is caught silently.** The saved password is checked against your account at launch and before every unlock, without typing anything at the lock screen. If it no longer matches, auto-unlock pauses and the menu asks you to set it again, so no failed attempts build up toward macOS's lockout.
@@ -115,7 +115,7 @@ Safety rules:
   - *Accessibility permission missing*: remove ProximityLock from Privacy & Security › Accessibility with **–**, then add it back. This happens after any rebuild with an ad-hoc signature; see the signing step above.
   - *Password typed but the Mac stayed locked*: set the password again with **Change Login Password…**. Also check that the lock screen uses the same keyboard layout as your desktop.
   - No *Last unlock* line after you come back: the phone wasn't measured as close enough. Recalibrate, or raise the lock distance; you're "back" at 70 % of it.
-  - **Recent Activity** in the menu shows each lock and unlock with its reason (distance, signal lost, Mac in use).
+  - **Recent Activity** in the menu shows each lock and unlock with its reason (distance, signal lost, Mac in use), and for a lock how long there had been no keyboard or mouse input.
   - Logs: `log stream --predicate 'subsystem == "dev.personal.ProximityLock"'`
 - **Keychain prompt on launch.** That happens after a rebuild changes the signature. Click *Always Allow*. The password is read at launch, while you are at the Mac, so the prompt never appears behind the lock screen.
 
