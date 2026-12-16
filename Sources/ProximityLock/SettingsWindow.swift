@@ -59,6 +59,7 @@ final class SettingsModel: ObservableObject {
                          Choice(title: "30 seconds", value: 30)]
     static let signalLoss = [Choice(title: "Lock after 15 seconds", value: 15), Choice(title: "Lock after 30 seconds", value: 30),
                              Choice(title: "Lock after 1 minute", value: 60), Choice(title: "Don't lock", value: 0)]
+    static let inUse = Settings.inUseChoices.map { Choice(title: $0.title, value: $0.seconds) }
     static let unlockWindows = [Choice(title: "5 minutes of locking", value: 5), Choice(title: "15 minutes of locking", value: 15),
                                 Choice(title: "30 minutes of locking", value: 30), Choice(title: "1 hour of locking", value: 60),
                                 Choice(title: "No limit", value: 0)]
@@ -266,7 +267,12 @@ struct SettingsView: View {
                 Picker("When the signal is lost", selection: model.optionalBinding(\.signalLossTimeout)) {
                     ForEach(SettingsModel.signalLoss, id: \.self) { Text($0.title).tag($0.value) }
                 }
-                Toggle("Don't lock while I'm using the Mac", isOn: model.binding(\.dontLockWhileInUse))
+                Picker(selection: model.optionalBinding(\.inUseHold)) {
+                    ForEach(SettingsModel.inUse, id: \.self) { Text($0.title).tag($0.value) }
+                } label: {
+                    Text("Don't lock while I'm using the Mac")
+                    Text("Longer covers reading or watching without touching anything, but locks later after you walk away.")
+                }
                 Toggle("Don't lock during video or calls", isOn: model.binding(\.dontLockWhileScreenKeptAwake))
                 Toggle(isOn: Binding(
                     get: { model.settings.notifyOnLock },

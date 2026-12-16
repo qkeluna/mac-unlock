@@ -59,7 +59,13 @@ extension AppDelegate {
         lossItem.submenu = signalLossMenu
         menu.addItem(lossItem)
 
-        inUseItem.target = self
+        for choice in Settings.inUseChoices {
+            let item = NSMenuItem(title: choice.title, action: #selector(selectInUse(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = choice.seconds
+            inUseMenu.addItem(item)
+        }
+        inUseItem.submenu = inUseMenu
         menu.addItem(inUseItem)
         screenAwakeItem.target = self
         menu.addItem(screenAwakeItem)
@@ -209,8 +215,9 @@ extension AppDelegate {
         }
     }
 
-    @objc func toggleInUse() {
-        settings.dontLockWhileInUse.toggle()
+    @objc func selectInUse(_ sender: NSMenuItem) {
+        guard let seconds = sender.representedObject as? Double else { return }
+        settings.inUseHold = seconds > 0 ? seconds : nil
         engine.settingsChanged()
     }
 

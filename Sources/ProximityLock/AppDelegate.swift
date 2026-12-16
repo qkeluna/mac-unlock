@@ -28,7 +28,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     let distanceMenu = NSMenu()
     let delayMenu = NSMenu()
     let signalLossMenu = NSMenu()
-    let inUseItem = NSMenuItem(title: "Don't Lock While I'm Using the Mac", action: #selector(toggleInUse), keyEquivalent: "")
+    let inUseItem = NSMenuItem(title: "Don't Lock While I'm Using the Mac", action: nil, keyEquivalent: "")
+    let inUseMenu = NSMenu()
     let notifyItem = NSMenuItem(title: "Notify When It Locks", action: #selector(toggleNotify), keyEquivalent: "")
     let screenAwakeItem = NSMenuItem(title: "Don't Lock During Video or Calls", action: #selector(toggleScreenAwake), keyEquivalent: "")
     let unlockWindowMenu = NSMenu()
@@ -156,7 +157,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             lastUnlockItem.isHidden = true
         }
         testUnlockItem.isEnabled = settings.autoUnlock
-        inUseItem.state = settings.dontLockWhileInUse ? .on : .off
+        let hold = settings.inUseHold ?? 0
+        for item in inUseMenu.items { item.state = (item.representedObject as? Double) == hold ? .on : .off }
         screenAwakeItem.state = settings.dontLockWhileScreenKeptAwake ? .on : .off
         notifyItem.state = settings.notifyOnLock ? .on : .off
         let window = settings.unlockWindowMinutes ?? 0
