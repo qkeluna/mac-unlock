@@ -171,8 +171,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 button.image = image
                 button.title = image == nil ? "PL" : ""
             }
-            let tip = "ProximityLock — \(header)"
-            if button.toolTip != tip { button.toolTip = tip }
+            // No toolTip on purpose: a tooltip that changes at runtime on a status
+            // item can leak into neighbouring menu bar items' hover areas, showing
+            // "ProximityLock — …" over other apps. The status is in the menu's first
+            // line, and VoiceOver gets it from the accessibility label instead.
+            button.toolTip = nil
+            let label = "ProximityLock, \(header)"
+            if button.accessibilityLabel() != label { button.setAccessibilityLabel(label) }
         }
 
         // The menu's contents are only rebuilt while you can see them.
