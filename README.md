@@ -61,6 +61,10 @@ Safety rules:
 - **It only unlocks after you were really gone.** While locked, the phone has to be measured away for at least 5 s. A lock caused by a brief signal dip, with the phone still next to you, stays locked until you unlock it yourself.
 - **It never locks while you're using the Mac.** Any keyboard, mouse or trackpad input in the last 10 s holds off locking, whatever the Bluetooth signal says. You can turn this off with **Don't Lock While I'm Using the Mac**.
 - It counts a lock as its own only if the screen locks within 5 s of its request. A lock from idle, the screensaver or the lid is never auto-unlocked.
+- **Auto-unlock has a time limit.** By default only locks less than 30 minutes old are auto-unlocked; older ones need your password or Touch ID. This limits what a stolen or forgotten phone can do later. Change it under **Auto-Unlock Only Within**.
+- **A changed login password is caught silently.** The saved password is checked against your account at launch and before every unlock, without typing anything at the lock screen. If it no longer matches, auto-unlock pauses and the menu asks you to set it again, so no failed attempts build up toward macOS's lockout.
+- **It never locks during video, calls or presentations** (any app keeping the display awake), unless you turn off **Don't Lock During Video or Calls**. Recent Activity names the app that held off a lock.
+- **Fast User Switching:** while another user is on screen, ProximityLock neither locks nor types anything.
 - **At most 2 unlock attempts** per lock, 6 s apart. The second attempt covers keystrokes lost while the display wakes, and a problem never turns into a string of failed password attempts.
 - **Lock Now** from the menu is treated as a manual lock and is never auto-unlocked.
 - 10 second grace period after launch, after wake from sleep, and after changing the device. No decisions are made then, while Bluetooth reconnects.

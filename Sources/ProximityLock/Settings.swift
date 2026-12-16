@@ -16,6 +16,8 @@ final class Settings {
         static let pathLossExponent = "pathLossExponent"
         static let autoUnlock = "autoUnlock"
         static let dontLockWhileInUse = "dontLockWhileInUse"
+        static let dontLockWhileScreenKeptAwake = "dontLockWhileScreenKeptAwake"
+        static let unlockWindowMinutes = "unlockWindowMinutes"
     }
 
     init() {
@@ -28,6 +30,8 @@ final class Settings {
             Key.pathLossExponent: 2.5,   // indoor environment
             Key.autoUnlock: false,
             Key.dontLockWhileInUse: true,
+            Key.dontLockWhileScreenKeptAwake: true,
+            Key.unlockWindowMinutes: 30.0, // 0 = no limit
         ])
     }
 
@@ -89,6 +93,22 @@ final class Settings {
     var dontLockWhileInUse: Bool {
         get { defaults.bool(forKey: Key.dontLockWhileInUse) }
         set { defaults.set(newValue, forKey: Key.dontLockWhileInUse) }
+    }
+
+    /// Skip locking while an app keeps the display awake (video, calls, slides).
+    var dontLockWhileScreenKeptAwake: Bool {
+        get { defaults.bool(forKey: Key.dontLockWhileScreenKeptAwake) }
+        set { defaults.set(newValue, forKey: Key.dontLockWhileScreenKeptAwake) }
+    }
+
+    /// Auto-unlock only locks younger than this (minutes); nil = no limit.
+    var unlockWindowMinutes: Double? {
+        get { let v = defaults.double(forKey: Key.unlockWindowMinutes); return v > 0 ? v : nil }
+        set { defaults.set(newValue ?? 0, forKey: Key.unlockWindowMinutes) }
+    }
+
+    var unlockGateConfig: AutoUnlockGate.Config {
+        AutoUnlockGate.Config(unlockWindow: unlockWindowMinutes.map { $0 * 60 })
     }
 
     var proximityConfig: ProximityConfig {
