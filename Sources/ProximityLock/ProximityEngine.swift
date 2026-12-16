@@ -71,6 +71,8 @@ final class ProximityEngine: BluetoothMonitorDelegate {
     private var lastUnlockAttempt: Date?
     private(set) var lastUnlock: UnlockReport?
 
+    private lazy var knownDeviceName: String? = settings.deviceName
+
     private var calibration: (samples: [Int], completion: (Int?) -> Void)?
 
     init(settings: Settings) {
@@ -78,11 +80,6 @@ final class ProximityEngine: BluetoothMonitorDelegate {
         bluetooth.delegate = self
         bluetooth.targetID = settings.deviceID
 
-        // A menu bar app has no visible windows, so App Nap would throttle our
-        // timers (especially while the screen is locked) and delay unlocking.
-        appNapActivity = ProcessInfo.processInfo.beginActivity(
-            options: [.userInitiatedAllowingIdleSystemSleep],
-            reason: "Monitoring iPhone proximity")
 
         screen.onLockStateChange = { [weak self] locked in
             guard let self else { return }
@@ -108,10 +105,38 @@ final class ProximityEngine: BluetoothMonitorDelegate {
             self?.startGracePeriod(10)
         }
 
-        let timer = Timer(timeInterval: 1.0, repeats: true) { [weak self] _ in self?.tick() }
-        timer.tolerance = 0.2
-        RunLoop.main.add(timer, forMode: .common) // keep ticking while the menu is open
-        self.timer = timer
+        updateActivityLevel()
+    }
+
+    /// Monitoring is running: a phone is chosen, Bluetooth is on and it's enabled.
+    private var isMonitoring: Bool {
+        settings.enabled && settings.deviceID != nil && bluetooth.state == .poweredOn
+    }
+
+    /// One shared timer drives everything (RSSI polling, decisions, the menu).
+    /// - Monitoring: every 1 s, and App Nap is held off, because a menu bar app has
+    ///   no windows and would otherwise get its timers throttled while the
+    ///   screen is locked, exactly when unlocking needs them.
+    /// - Idle (paused, no phone, Bluetooth off): every 5 s, and App Nap is allowed.
+    private func updateActivityLevel() {
+        let monitoring = isMonitoring
+        // The device picker shows live signal bars, so it also gets 1 s updates.
+        let interval: TimeInterval = (monitoring || bluetooth.isPickerOpen) ? 1 : 5
+        if timer?.timeInterval != interval {
+            timer?.invalidate()
+            let timer = Timer(timeInterval: interval, repeats: true) { [weak self] _ in self?.tick() }
+            timer.tolerance = interval * 0.25 // lets macOS coalesce our wakeups with others
+            RunLoop.main.add(timer, forMode: .common) // keep ticking while the menu is open
+            self.timer = timer
+        }
+        if monitoring, appNapActivity == nil {
+            appNapActivity = ProcessInfo.processInfo.beginActivity(
+                options: [.userInitiatedAllowingIdleSystemSleep],
+                reason: "Monitoring iPhone proximity")
+        } else if !monitoring, let activity = appNapActivity {
+            ProcessInfo.processInfo.endActivity(activity)
+            appNapActivity = nil
+        }
     }
 
     // MARK: - Public
@@ -135,15 +160,23 @@ final class ProximityEngine: BluetoothMonitorDelegate {
     func selectDevice(_ device: DiscoveredDevice?) {
         settings.deviceID = device?.id
         settings.deviceName = device?.name
+        knownDeviceName = device?.name
         bluetooth.targetID = device?.id
         estimator.reset()
         policy = ProximityPolicy()
         lastSignal = Date()
         startGracePeriod(8)
+        updateActivityLevel()
         onUpdate?()
     }
 
+    func setPickerOpen(_ open: Bool) {
+        bluetooth.isPickerOpen = open
+        updateActivityLevel()
+    }
+
     func settingsChanged() {
+        updateActivityLevel()
         policy.resetTimers()
         startGracePeriod(2)
         onUpdate?()
@@ -200,11 +233,16 @@ final class ProximityEngine: BluetoothMonitorDelegate {
         lastSignal = Date()
         estimator.add(rssi: rssi)
         calibration?.samples.append(rssi)
-        if let name = monitor.targetName, name != settings.deviceName { settings.deviceName = name }
+        // Cheap string compare per sample; UserDefaults is only written when the name changes.
+        if let name = monitor.targetName, name != knownDeviceName {
+            knownDeviceName = name
+            settings.deviceName = name
+        }
     }
 
     func bluetoothMonitorDidChangeState(_ monitor: BluetoothMonitor) {
         if monitor.state != .poweredOn { lastSignal = Date() } // don't treat "Bluetooth off" as "phone gone"
+        updateActivityLevel()
         onUpdate?()
     }
 
@@ -242,6 +280,7 @@ final class ProximityEngine: BluetoothMonitorDelegate {
 
     private func tick() {
         defer { onUpdate?() }
+        bluetooth.poll()
         let now = Date()
         guard settings.enabled, settings.deviceID != nil, bluetooth.state == .poweredOn,
               now >= graceUntil, !isCalibrating else { return }

@@ -83,6 +83,23 @@ Safety rules:
   - Logs: `log stream --predicate 'subsystem == "dev.personal.ProximityLock"'`
 - **Keychain prompt on launch.** That happens after a rebuild changes the signature. Click *Always Allow*. The password is read at launch, while you are at the Mac, so the prompt never appears behind the lock screen.
 
+## Resource use
+
+ProximityLock is built to be close to invisible to the rest of the system:
+
+- **One timer.** A single 1 s tick polls the phone and makes decisions. It is tolerance-tagged, so macOS can batch it with other wakeups. When the app is paused, has no phone chosen, or Bluetooth is off, the tick drops to every 5 s and App Nap is allowed again.
+- **Little Bluetooth work.** While the phone is connected there is no scanning at all, just one signal-strength read per second on the existing connection. Advertisement packets from other nearby devices are dropped immediately unless the device picker is open.
+- **Bounded memory.** The app keeps 6 s of signal samples, 15 activity entries, and a device list that exists only while the picker is open.
+- **The menu does no work while closed.** Its contents update only while it is open; the menu bar icon and tooltip are redrawn only when they change.
+
+CI launches the app on every push and fails if it averages more than 1 % CPU or uses more than 60 MB of memory (`scripts/measure-resources.sh`). You can run the same check on your Mac:
+
+```bash
+./scripts/measure-resources.sh 60 /Applications/ProximityLock.app
+```
+
+Quit the copy in the menu bar first, so the script measures a fresh instance. Activity Monitor › Energy also shows the app's live Energy Impact.
+
 ## Security notes
 
 Auto-unlock trades security for convenience. Anyone who has your iPhone and gets close to your Mac can unlock it. So can someone who relays its Bluetooth signal, which is a known attack on BLE proximity systems. Leave auto-unlock off if that matters to you. Auto-lock on its own is always safe.
