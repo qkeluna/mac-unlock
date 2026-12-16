@@ -31,6 +31,18 @@ final class DistanceEstimatorTests: XCTestCase {
         XCTAssertNil(e.smoothedRSSI(now: t.addingTimeInterval(6)))
     }
 
+    func testShortWindowReactsFaster() {
+        let e = DistanceEstimator(window: 6)
+        let t = Date()
+        for i in 0..<5 { e.add(rssi: -85, at: t.addingTimeInterval(Double(i))) }
+        e.add(rssi: -58, at: t.addingTimeInterval(5))
+        e.add(rssi: -57, at: t.addingTimeInterval(5.5))
+        let now = t.addingTimeInterval(5.6)
+        XCTAssertEqual(e.smoothedRSSI(now: now), -85)
+        // The last 1 s holds only the two "back at the desk" readings.
+        XCTAssertEqual(e.smoothedRSSI(now: now, within: 1), -57.5)
+    }
+
     func testIgnoresInvalidRSSI() {
         let e = DistanceEstimator()
         e.add(rssi: 127)
@@ -77,6 +89,16 @@ final class ProximityPolicyTests: XCTestCase {
         XCTAssertEqual(p.zone, .away)
         XCTAssertEqual(p.update(distance: 1.2, signalAge: 0, now: at(12), config: config), .unlock)
         XCTAssertEqual(p.zone, .near)
+    }
+
+    func testRecentDistanceUnlocksBeforeLongWindowCatchesUp() {
+        var p = ProximityPolicy()
+        _ = p.update(distance: 1, signalAge: 0, now: at(0), config: config)
+        _ = p.update(distance: 4, signalAge: 0, now: at(1), config: config)
+        XCTAssertEqual(p.update(distance: 4, signalAge: 0, now: at(10), config: config), .lock)
+        // Long window still says 4 m, short window already sees you at the desk.
+        XCTAssertEqual(p.update(distance: 4, recentDistance: 1, signalAge: 0, now: at(11), config: config), .unlock)
+        XCTAssertEqual(p.farSince, nil)
     }
 
     func testSignalLossLocksWithoutExtraDelay() {

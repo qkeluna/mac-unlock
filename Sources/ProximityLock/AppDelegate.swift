@@ -12,12 +12,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let menu = NSMenu()
     private let deviceMenu = NSMenu()
     private var deviceMenuOpen = false
+    private var mainMenuOpen = false
     private var showAllDevices = false
+    private var currentIcon: String?
 
     // Items that change while the menu is open.
     private let headerItem = NSMenuItem()
     private let detailItem = NSMenuItem()
     private let warningItem = NSMenuItem()
+    private let fixPermissionItem = NSMenuItem(title: "Open Accessibility Settings…", action: #selector(openAccessibility), keyEquivalent: "")
+    private let lastUnlockItem = NSMenuItem()
+    private let testUnlockItem = NSMenuItem(title: "Test Unlock (locks for 6 s)", action: #selector(testUnlock), keyEquivalent: "")
     private let enabledItem = NSMenuItem(title: "Proximity Lock Enabled", action: #selector(toggleEnabled), keyEquivalent: "")
     private let deviceItem = NSMenuItem(title: "iPhone", action: nil, keyEquivalent: "")
     private let distanceMenu = NSMenu()
@@ -59,6 +64,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(headerItem)
         menu.addItem(detailItem)
         menu.addItem(warningItem)
+        fixPermissionItem.target = self
+        menu.addItem(fixPermissionItem)
         menu.addItem(.separator())
 
         enabledItem.target = self
@@ -107,6 +114,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         passwordItem.target = self
         menu.addItem(autoUnlockItem)
         menu.addItem(passwordItem)
+        testUnlockItem.target = self
+        menu.addItem(testUnlockItem)
+        lastUnlockItem.isEnabled = false
+        menu.addItem(lastUnlockItem)
         menu.addItem(.separator())
 
         let lockItem = NSMenuItem(title: "Lock Now", action: #selector(lockNow), keyEquivalent: "l")
@@ -121,12 +132,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     // MARK: - NSMenuDelegate
 
     func menuWillOpen(_ menu: NSMenu) {
-        if menu === deviceMenu { deviceMenuOpen = true; rebuildDeviceMenu() }
+        if menu === self.menu { mainMenuOpen = true }
+        if menu === deviceMenu {
+            deviceMenuOpen = true
+            engine.bluetooth.isPickerOpen = true // full scan only while picking
+            rebuildDeviceMenu()
+        }
         refresh()
     }
 
     func menuDidClose(_ menu: NSMenu) {
-        if menu === deviceMenu { deviceMenuOpen = false }
+        if menu === self.menu { mainMenuOpen = false }
+        if menu === deviceMenu {
+            deviceMenuOpen = false
+            engine.bluetooth.isPickerOpen = false
+        }
     }
 
     // MARK: - Refresh
@@ -136,12 +156,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let (symbol, header) = describe(s)
 
         if let button = statusItem?.button {
-            let image = NSImage(systemSymbolName: symbol, accessibilityDescription: header)
-            image?.isTemplate = true
-            button.image = image
-            button.title = image == nil ? "PL" : ""
+            if symbol != currentIcon {
+                currentIcon = symbol
+                let image = Self.menuBarIcon(symbol)
+                button.image = image
+                button.title = image == nil ? "PL" : ""
+            }
             button.toolTip = "ProximityLock — \(header)"
         }
+
+        // The menu's contents are only rebuilt while you can see them.
+        guard mainMenuOpen || deviceMenuOpen else { return }
 
         headerItem.attributedTitle = NSAttributedString(string: header, attributes: [.font: NSFont.boldSystemFont(ofSize: NSFont.systemFontSize)])
 
@@ -157,6 +182,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let warning = currentWarning()
         warningItem.title = warning.map { "⚠︎ \($0)" } ?? ""
         warningItem.isHidden = warning == nil
+        fixPermissionItem.isHidden = !(settings.autoUnlock && !ScreenController.canPostKeyboardEvents)
+
+        if let report = engine.lastUnlock {
+            let time = DateFormatter.localizedString(from: report.date, dateStyle: .none, timeStyle: .short)
+            lastUnlockItem.title = "Last unlock \(time): \(report.outcome.description)"
+            lastUnlockItem.isHidden = false
+        } else {
+            lastUnlockItem.isHidden = true
+        }
+        testUnlockItem.isEnabled = settings.autoUnlock
 
         enabledItem.state = settings.enabled ? .on : .off
         deviceItem.title = "iPhone: \(settings.deviceName ?? (s.hasDevice ? "Selected" : "Choose…"))"
@@ -175,20 +210,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func describe(_ s: ProximityEngine.Status) -> (symbol: String, text: String) {
         switch s.bluetoothState {
         case .poweredOn: break
-        case .unauthorized: return ("exclamationmark.triangle", "Bluetooth access not allowed")
-        case .poweredOff: return ("exclamationmark.triangle", "Bluetooth is off")
-        case .unsupported: return ("exclamationmark.triangle", "Bluetooth LE not supported")
-        default: return ("ellipsis.circle", "Starting Bluetooth…")
+        case .unauthorized: return ("warning", "Bluetooth access not allowed")
+        case .poweredOff: return ("warning", "Bluetooth is off")
+        case .unsupported: return ("warning", "Bluetooth LE not supported")
+        default: return ("idle", "Starting Bluetooth…")
         }
-        if !s.hasDevice { return ("iphone", "Choose your iPhone to start") }
-        if engine.isCalibrating { return ("scope", "Calibrating — keep your iPhone 1 m away") }
-        if !s.enabled { return ("pause.circle", "Paused") }
+        if !s.hasDevice { return ("idle", "Choose your iPhone to start") }
+        if engine.isCalibrating { return ("idle", "Calibrating — keep your iPhone 1 m away") }
+        if !s.enabled { return ("paused", "Paused") }
 
         let distance = s.distance.map { "~" + Self.format(meters: $0) } ?? "no signal"
         switch s.zone {
-        case .near: return ("iphone.radiowaves.left.and.right", "iPhone nearby — \(distance)")
-        case .away: return (s.isLocked ? "lock.fill" : "iphone.slash", "iPhone away — \(distance)")
-        case .unknown: return ("iphone", "Measuring — \(distance)")
+        case .near: return ("near", "iPhone nearby — \(distance)")
+        case .away: return (s.isLocked ? "locked" : "away", "iPhone away — \(distance)")
+        case .unknown: return ("idle", "Measuring — \(distance)")
         }
     }
 
@@ -197,7 +232,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return "Allow Bluetooth in System Settings › Privacy & Security"
         }
         if settings.autoUnlock {
-            if !ScreenController.hasAccessibilityPermission { return "Unlock needs Accessibility permission" }
+            if !ScreenController.canPostKeyboardEvents {
+                return "Unlock needs Accessibility permission (re-add the app after a rebuild)"
+            }
             if engine.unlockPassword == nil { return "Unlock needs your login password" }
         }
         return nil
@@ -209,7 +246,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         deviceMenu.removeAllItems()
         let devices = engine.bluetooth.recentDevices(appleOnly: !showAllDevices)
 
-        let hint = NSMenuItem(title: "Unlock your iPhone and hold it next to the Mac.\nIt's usually the strongest signal at the top.", action: nil, keyEquivalent: "")
+        let hint = NSMenuItem(title: "Hold your iPhone next to the Mac — it's usually the top entry", action: nil, keyEquivalent: "")
         hint.isEnabled = false
         deviceMenu.addItem(hint)
         deviceMenu.addItem(.separator())
@@ -300,6 +337,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         engine.lockNow()
     }
 
+    @objc private func openAccessibility() {
+        ScreenController.requestKeyboardPermission()
+        ScreenController.openAccessibilitySettings()
+    }
+
+    @objc private func testUnlock() {
+        guard ScreenController.canPostKeyboardEvents else {
+            let alert = NSAlert()
+            alert.messageText = "Accessibility permission needed"
+            alert.informativeText = "Turn on ProximityLock in System Settings › Privacy & Security › Accessibility. If it's already on, select it, click “–” to remove it, then add it again with “+” from /Applications."
+            alert.addButton(withTitle: "Open Settings")
+            alert.addButton(withTitle: "Cancel")
+            if runModal(alert) == .alertFirstButtonReturn { openAccessibility() }
+            return
+        }
+        guard engine.unlockPassword != nil || promptForPassword() else { return }
+        engine.testUnlock()
+    }
+
     @objc private func calibrate() {
         let alert = NSAlert()
         alert.messageText = "Calibrate at 1 meter"
@@ -351,8 +407,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if engine.unlockPassword == nil, !promptForPassword() { return }
 
         settings.autoUnlock = true
-        if !ScreenController.hasAccessibilityPermission {
-            ScreenController.requestAccessibilityPermission()
+        if !ScreenController.canPostKeyboardEvents {
+            ScreenController.requestKeyboardPermission()
         }
         refresh()
     }
@@ -431,6 +487,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func runModal(_ alert: NSAlert) -> NSApplication.ModalResponse {
         NSApp.activate(ignoringOtherApps: true)
         return alert.runModal()
+    }
+
+    /// Custom template icons from the app bundle, with SF Symbols as a fallback
+    /// (e.g. when running the bare executable with `swift run`).
+    private static func menuBarIcon(_ name: String) -> NSImage? {
+        if let image = NSImage(named: "menubar-\(name)") {
+            image.size = NSSize(width: 18, height: 18)
+            image.isTemplate = true
+            return image
+        }
+        let fallback: [String: String] = [
+            "near": "iphone.radiowaves.left.and.right", "away": "iphone.slash", "locked": "lock.fill",
+            "paused": "pause.circle", "warning": "exclamationmark.triangle", "idle": "iphone",
+        ]
+        let image = NSImage(systemSymbolName: fallback[name] ?? "iphone", accessibilityDescription: "ProximityLock")
+        image?.isTemplate = true
+        return image
     }
 
     private static func format(meters: Double) -> String {

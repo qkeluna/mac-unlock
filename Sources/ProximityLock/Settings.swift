@@ -50,10 +50,10 @@ final class Settings {
         set { defaults.set(newValue, forKey: Key.lockDistance) }
     }
 
-    /// The phone has to come back to 60 % of the lock distance (min 0.5 m) before
+    /// The phone has to come back to 70 % of the lock distance (min 0.75 m) before
     /// it counts as "back". The gap prevents lock/unlock flapping at the boundary.
     var unlockDistance: Double {
-        max(0.5, lockDistance * 0.6)
+        min(lockDistance, max(0.75, lockDistance * 0.7))
     }
 
     var lockDelay: TimeInterval {
