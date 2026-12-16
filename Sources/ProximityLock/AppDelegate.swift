@@ -29,6 +29,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let delayMenu = NSMenu()
     private let signalLossMenu = NSMenu()
     private let inUseItem = NSMenuItem(title: "Don't Lock While I'm Using the Mac", action: #selector(toggleInUse), keyEquivalent: "")
+    private let notifyItem = NSMenuItem(title: "Notify When It Locks", action: #selector(toggleNotify), keyEquivalent: "")
     private let screenAwakeItem = NSMenuItem(title: "Don't Lock During Video or Calls", action: #selector(toggleScreenAwake), keyEquivalent: "")
     private let unlockWindowMenu = NSMenu()
     private let activityMenu = NSMenu()
@@ -47,6 +48,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             testUnlock: { [weak self] in self?.testUnlock() },
             calibrate: { [weak self] id in self?.startCalibration(of: id) },
             toggleLaunchAtLogin: { [weak self] in self?.toggleLaunchAtLogin() },
+            toggleNotifications: { [weak self] in self?.toggleNotify() },
             openAccessibility: { [weak self] in self?.openAccessibility() })))
     private var settingsWindowCreated = false
 
@@ -65,6 +67,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
 
         engine.onUpdate = { [weak self] in self?.refresh() }
+        engine.notifier.onChange = { [weak self] in self?.refresh() }
+        engine.notifier.onOpen = { [weak self] in self?.openSettings() }
         refresh()
 
         if settings.deviceIDs.isEmpty {
@@ -133,6 +137,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(inUseItem)
         screenAwakeItem.target = self
         menu.addItem(screenAwakeItem)
+        notifyItem.target = self
+        menu.addItem(notifyItem)
         calibrateItem.target = self
         menu.addItem(calibrateItem)
         menu.addItem(.separator())
@@ -178,7 +184,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     // MARK: - NSMenuDelegate
 
     func menuWillOpen(_ menu: NSMenu) {
-        if menu === self.menu { mainMenuOpen = true }
+        if menu === self.menu {
+            mainMenuOpen = true
+            // Notifications may have been switched off in System Settings meanwhile.
+            if settings.notifyOnLock { engine.notifier.refreshAuthorization() }
+        }
         if menu === deviceMenu {
             deviceMenuOpen = true
             engine.setPickerOpen(true) // full scan only while picking
@@ -252,6 +262,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         testUnlockItem.isEnabled = settings.autoUnlock
         inUseItem.state = settings.dontLockWhileInUse ? .on : .off
         screenAwakeItem.state = settings.dontLockWhileScreenKeptAwake ? .on : .off
+        notifyItem.state = settings.notifyOnLock ? .on : .off
         let window = settings.unlockWindowMinutes ?? 0
         for item in unlockWindowMenu.items { item.state = (item.representedObject as? Double) == window ? .on : .off }
 
@@ -313,6 +324,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func currentWarning() -> String? {
         if engine.bluetooth.state == .unauthorized {
             return "Allow Bluetooth in System Settings › Privacy & Security"
+        }
+        if settings.notifyOnLock, engine.notifier.isAuthorized == false {
+            return "Notifications are off for ProximityLock in System Settings › Notifications"
         }
         if settings.autoUnlock {
             if !ScreenController.canPostKeyboardEvents {
@@ -398,6 +412,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard let minutes = sender.representedObject as? Double else { return }
         settings.unlockWindowMinutes = minutes > 0 ? minutes : nil
         engine.settingsChanged()
+    }
+
+    @objc private func toggleNotify() {
+        if settings.notifyOnLock {
+            settings.notifyOnLock = false
+            engine.notifier.remove([.locked, .unlockFailed])
+            refresh()
+            return
+        }
+        engine.notifier.requestAuthorization { [weak self] granted in
+            guard let self else { return }
+            if granted {
+                self.settings.notifyOnLock = true
+            } else {
+                let alert = NSAlert()
+                alert.messageText = "Notifications are turned off for ProximityLock"
+                alert.informativeText = "Allow them in System Settings › Notifications › ProximityLock, then turn this on again."
+                alert.addButton(withTitle: "Open Settings")
+                alert.addButton(withTitle: "Cancel")
+                if self.runModal(alert) == .alertFirstButtonReturn,
+                   let url = URL(string: "x-apple.systempreferences:com.apple.preference.notifications") {
+                    NSWorkspace.shared.open(url)
+                }
+            }
+            self.refresh()
+        }
     }
 
     @objc private func toggleInUse() {

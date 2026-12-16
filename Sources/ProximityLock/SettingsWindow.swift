@@ -12,6 +12,7 @@ struct SettingsActions {
     var testUnlock: () -> Void
     var calibrate: (UUID) -> Void
     var toggleLaunchAtLogin: () -> Void
+    var toggleNotifications: () -> Void
     var openAccessibility: () -> Void
 }
 
@@ -267,6 +268,12 @@ struct SettingsView: View {
                 }
                 Toggle("Don't lock while I'm using the Mac", isOn: model.binding(\.dontLockWhileInUse))
                 Toggle("Don't lock during video or calls", isOn: model.binding(\.dontLockWhileScreenKeptAwake))
+                Toggle(isOn: Binding(
+                    get: { model.settings.notifyOnLock },
+                    set: { _ in model.perform { model.actions.toggleNotifications() } })) {
+                    Text("Notify when it locks")
+                    Text("A silent notification says why the Mac locked, and tells you if it couldn't unlock.")
+                }
             }
 
             Section("Unlocking") {
