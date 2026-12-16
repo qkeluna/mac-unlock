@@ -37,7 +37,11 @@ If you'd rather make the certificate by hand: **Keychain Access › Certificate 
 
 1. **Allow Bluetooth** when macOS asks.
 2. Unlock your iPhone and hold it next to the Mac. Open the menu, go to **iPhone: Choose…**, and pick your phone. It is usually the strongest signal at the top. Until your phone connects it may show up as "Unnamed Apple device"; after you select it, it gets its real name (for example "Alex's iPhone").
-3. **Calibrate at 1 Meter…**: put the phone 1 m away and click Start. This sets the reference signal strength, which makes the distance estimates much more accurate for your phone and room.
+3. **Calibrate Distance…** (two steps, about 30 s; locking is paused meanwhile):
+   1. Put the phone 1 m away and measure.
+   2. Move it farther, ideally to about your lock distance, pick that distance (2–5 m) and measure again.
+
+   The first point sets how strong your phone's signal is at 1 m. The second measures how quickly the signal fades in *your* room: the fade factor *n*. With both, distances are most accurate around the lock distance, which is where accuracy matters. You can stop after step 1 with **Use 1 m Only**. Calibrate again if you change desks or rooms.
 4. Choose **Lock When Farther Than** (1, 1.5, 2, 3, 4 or 5 m) and a **Lock Delay**.
 5. Optional: turn on **Unlock When I Return**:
    - Enter your login password. It is checked against your account and saved in your login keychain.
@@ -50,7 +54,7 @@ If you'd rather make the certificate by hand: **Keychain Access › Certificate 
 | Piece | What it does |
 | --- | --- |
 | `BluetoothMonitor` | Keeps a GATT connection to the chosen phone and reads its RSSI every second, even when the phone is locked in your pocket. It scans for advertisements only while the phone is disconnected or the device picker is open, which saves battery. If the phone goes out of range, a pending connection reconnects automatically when it comes back. |
-| `DistanceEstimator` | Takes the **median** RSSI to reject spikes, then converts it to meters using the log-distance path-loss model: `d = 10^((RSSI@1m − RSSI) / (10·n))`, with `n = 2.5` for indoors. Leaving is judged over a 6 s window, which is conservative. Returning is judged over 2.5 s, so it reacts quickly. |
+| `DistanceEstimator` | Takes the **median** RSSI to reject spikes, then converts it to meters using the log-distance path-loss model: `d = 10^((RSSI@1m − RSSI) / (10·n))`, where the reference and *n* come from calibration (defaults: −59 dBm and 2.5). `TwoPointCalibration` fits both from the two measurements. It rejects a far point that isn't clearly weaker and limits *n* to a realistic 1.6–4.5. Leaving is judged over a 6 s window, which is conservative. Returning is judged over 2.5 s, so it reacts quickly. |
 | `ProximityPolicy` | Locks when the phone stays beyond the lock distance for the lock delay, or when no signal arrives for the signal-lost timeout. It counts the phone as back inside **70 %** of the lock distance (at least 0.75 m). That gap stops the Mac flapping between locked and unlocked at the boundary. Locking fires only on the near → away transition, so if you unlock by hand while the phone is away, the Mac isn't re-locked right away. |
 | `ScreenController` | Locks with `SACLockScreenImmediate`, falling back to `pmset displaysleepnow`. To unlock, it first waits until the display is actually on, then taps Shift to focus the password field and clears the field. It types the password as real key presses for your current keyboard layout, presses Return, and checks that the Mac unlocked. Before typing, it confirms that the lock screen is really showing. |
 | App Nap | Turned off for this app. A menu bar app has no windows, so macOS would otherwise throttle its timers while the screen is locked, which is exactly when unlocking needs them. |
