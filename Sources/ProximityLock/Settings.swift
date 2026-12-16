@@ -19,6 +19,7 @@ final class Settings {
         static let pathLossExponent = "pathLossExponent"
         static let autoUnlock = "autoUnlock"
         static let dontLockWhileInUse = "dontLockWhileInUse"
+        static let inUseSeconds = "inUseSeconds"
         static let dontLockWhileScreenKeptAwake = "dontLockWhileScreenKeptAwake"
         static let unlockWindowMinutes = "unlockWindowMinutes"
         static let notifyOnLock = "notifyOnLock"
@@ -34,6 +35,7 @@ final class Settings {
             Key.pathLossExponent: 2.5,   // indoor environment
             Key.autoUnlock: false,
             Key.dontLockWhileInUse: true,
+            Key.inUseSeconds: 30.0,
             Key.dontLockWhileScreenKeptAwake: true,
             Key.unlockWindowMinutes: 30.0, // 0 = no limit
             Key.notifyOnLock: false,
@@ -150,6 +152,33 @@ final class Settings {
         get { defaults.bool(forKey: Key.dontLockWhileInUse) }
         set { defaults.set(newValue, forKey: Key.dontLockWhileInUse) }
     }
+
+    /// How recent the last keyboard/mouse input must be for the Mac to count as in use.
+    var inUseSeconds: TimeInterval {
+        get { defaults.double(forKey: Key.inUseSeconds) }
+        set { defaults.set(newValue, forKey: Key.inUseSeconds) }
+    }
+
+    /// Both in-use settings as one value: nil = off (lock regardless of input).
+    /// Setting a time also turns the option on, so a menu choice is one click.
+    var inUseHold: TimeInterval? {
+        get { dontLockWhileInUse ? inUseSeconds : nil }
+        set {
+            if let seconds = newValue, seconds > 0 {
+                inUseSeconds = seconds
+                dontLockWhileInUse = true
+            } else {
+                dontLockWhileInUse = false
+            }
+        }
+    }
+
+    /// Choices offered in the menu and the settings window (0 = off).
+    static let inUseChoices: [(title: String, seconds: Double)] = [
+        ("Input in the last 10 seconds", 10), ("Input in the last 30 seconds", 30),
+        ("Input in the last minute", 60), ("Input in the last 2 minutes", 120),
+        ("Off (lock regardless)", 0),
+    ]
 
     /// Skip locking while an app keeps the display awake (video, calls, slides).
     var dontLockWhileScreenKeptAwake: Bool {

@@ -88,9 +88,6 @@ final class ProximityEngine: BluetoothMonitorDelegate {
     /// The saved password failed verification; auto-unlock is off until it's set again.
     private(set) var passwordRejected = false
 
-    /// Seconds of keyboard/mouse inactivity after which you count as "not using
-    /// the Mac". Long enough to cover reading or watching without touching anything.
-    private let inUseThreshold: TimeInterval = 30
     private var lockSuppressedLogged = false
 
     private(set) var activity: [ActivityEntry] = []
@@ -485,7 +482,9 @@ final class ProximityEngine: BluetoothMonitorDelegate {
         if !screen.isLocked, wouldBeFar, policy.zone != .away {
             let secondsIdle = ScreenController.secondsSinceUserInput()
             idle = secondsIdle
-            if settings.dontLockWhileInUse, secondsIdle < inUseThreshold {
+            // You count as using the Mac while your last input is more recent
+            // than the chosen time (default 30 s, to cover reading or watching).
+            if let hold = settings.inUseHold, secondsIdle < hold {
                 holdReason = "Mac in use"
             } else if settings.dontLockWhileScreenKeptAwake, let app = ScreenController.displayAwakeHolder() {
                 holdReason = "\(app) is keeping the screen awake"
