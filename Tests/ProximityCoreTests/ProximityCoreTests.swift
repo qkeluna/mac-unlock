@@ -39,7 +39,8 @@ final class DistanceEstimatorTests: XCTestCase {
         e.add(rssi: -57, at: t.addingTimeInterval(5.5))
         let now = t.addingTimeInterval(5.6)
         XCTAssertEqual(e.smoothedRSSI(now: now), -85)
-        XCTAssertEqual(e.smoothedRSSI(now: now, within: 2), -57.5)
+        // The last 1 s holds only the two "back at the desk" readings.
+        XCTAssertEqual(e.smoothedRSSI(now: now, within: 1), -57.5)
     }
 
     func testIgnoresInvalidRSSI() {
