@@ -101,6 +101,26 @@ final class ProximityPolicyTests: XCTestCase {
         XCTAssertEqual(p.farSince, nil)
     }
 
+    func testNoLockWhileMacIsInUse() {
+        var p = ProximityPolicy()
+        _ = p.update(distance: 1, signalAge: 0, now: at(0), config: config)
+        for t in stride(from: 1.0, through: 20, by: 1) {
+            XCTAssertEqual(p.update(distance: 4, signalAge: 0, now: at(t), config: config, suppressLock: true), .none)
+        }
+        XCTAssertEqual(p.zone, .near)
+        // Once you stop using it, the full lock delay starts over.
+        XCTAssertEqual(p.update(distance: 4, signalAge: 0, now: at(21), config: config), .none)
+        XCTAssertEqual(p.update(distance: 4, signalAge: 0, now: at(26), config: config), .lock)
+    }
+
+    func testNoLockWhileShortWindowSaysNear() {
+        var p = ProximityPolicy()
+        _ = p.update(distance: 1, signalAge: 0, now: at(0), config: config)
+        for t in stride(from: 1.0, through: 10, by: 1) {
+            XCTAssertNotEqual(p.update(distance: 4, recentDistance: 2, signalAge: 0, now: at(t), config: config), .lock)
+        }
+    }
+
     func testSignalLossLocksWithoutExtraDelay() {
         var p = ProximityPolicy()
         _ = p.update(distance: 1, signalAge: 0, now: at(0), config: config)

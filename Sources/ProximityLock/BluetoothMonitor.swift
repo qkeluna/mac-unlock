@@ -33,6 +33,8 @@ final class BluetoothMonitor: NSObject, CBCentralManagerDelegate, CBPeripheralDe
     private var central: CBCentralManager!
     private var peripheral: CBPeripheral?
     private var rssiTimer: Timer?
+    /// Last successful `readRSSI()` on the connection.
+    private var lastPolledRSSI: Date?
 
     /// Every device seen recently, for the device picker.
     private(set) var devices: [UUID: DiscoveredDevice] = [:]
@@ -136,6 +138,7 @@ final class BluetoothMonitor: NSObject, CBCentralManagerDelegate, CBPeripheralDe
         guard error == nil, peripheral.identifier == targetID else { return }
         let rssi = RSSI.intValue
         guard rssi < 0, rssi > -127 else { return }
+        lastPolledRSSI = Date()
         if var device = devices[peripheral.identifier] {
             device.rssi = rssi
             device.lastSeen = Date()
@@ -156,7 +159,9 @@ final class BluetoothMonitor: NSObject, CBCentralManagerDelegate, CBPeripheralDe
     /// phone is connected, RSSI comes from `readRSSI()` and scanning stops.
     private func updateScanning() {
         guard central.state == .poweredOn else { return }
-        let wanted = isPickerOpen || (targetID != nil && !isConnected)
+        // Also scan while the connection is "up" but RSSI reads have stalled, so
+        // advertisements keep the signal fresh instead of looking like the phone left.
+        let wanted = isPickerOpen || (targetID != nil && (!isConnected || pollingStalled))
         if wanted, !central.isScanning {
             central.scanForPeripherals(withServices: nil, options: [CBCentralManagerScanOptionAllowDuplicatesKey: true])
         } else if !wanted, central.isScanning {
@@ -185,13 +190,27 @@ final class BluetoothMonitor: NSObject, CBCentralManagerDelegate, CBPeripheralDe
 
     private func startPolling() {
         stopPolling()
+        lastPolledRSSI = Date()
         let timer = Timer(timeInterval: 1.0, repeats: true) { [weak self] _ in
-            guard let p = self?.peripheral, p.state == .connected else { return }
+            guard let self, let p = self.peripheral, p.state == .connected else { return }
             p.readRSSI()
+            self.updateScanning()
+            // A connection that stopped answering for a while is reset; a fresh
+            // connection usually brings readings back.
+            if let last = self.lastPolledRSSI, Date().timeIntervalSince(last) > 12 {
+                appLog.info("RSSI reads stalled, reconnecting")
+                self.lastPolledRSSI = Date()
+                self.central.cancelPeripheralConnection(p) // didDisconnect re-issues connect()
+            }
         }
         RunLoop.main.add(timer, forMode: .common)
         rssiTimer = timer
         peripheral?.readRSSI()
+    }
+
+    private var pollingStalled: Bool {
+        guard isConnected, let last = lastPolledRSSI else { return false }
+        return Date().timeIntervalSince(last) > 3
     }
 
     private func stopPolling() {

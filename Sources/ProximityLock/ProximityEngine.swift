@@ -16,6 +16,11 @@ final class ProximityEngine: BluetoothMonitorDelegate {
         var enabled: Bool
     }
 
+    struct ActivityEntry {
+        let date: Date
+        let text: String
+    }
+
     struct UnlockReport {
         let date: Date
         let outcome: ScreenController.UnlockOutcome
@@ -37,10 +42,25 @@ final class ProximityEngine: BluetoothMonitorDelegate {
     /// No decisions before this time (app launch, wake from sleep, settings change).
     private var graceUntil = Date().addingTimeInterval(10)
     private var timer: Timer?
-    private var activity: NSObjectProtocol?
+    private var appNapActivity: NSObjectProtocol?
 
     /// Only auto-unlock a lock that we caused; manual locks stay locked.
+    /// Set only when the screen actually locks right after we asked it to, so a
+    /// failed proximity lock can never "adopt" a later idle or manual lock.
     private(set) var lockedByUs = false
+    private var proximityLockRequestedAt: Date?
+
+    /// Seconds (ticks) the phone was measured *away* while locked by us. Auto-unlock
+    /// needs a few of them: a lock caused by a brief signal dip, with the phone
+    /// still next to you, is then never undone automatically.
+    private var awayEvidence = 0
+    private let requiredAwayEvidence = 5
+
+    /// Seconds of keyboard/mouse inactivity after which you count as "not using the Mac".
+    private let inUseThreshold: TimeInterval = 10
+    private var lockSuppressedLogged = false
+
+    private(set) var activity: [ActivityEntry] = []
     /// Cached so the keychain is never read while the Mac is locked.
     var unlockPassword: String?
 
@@ -60,15 +80,21 @@ final class ProximityEngine: BluetoothMonitorDelegate {
 
         // A menu bar app has no visible windows, so App Nap would throttle our
         // timers (especially while the screen is locked) and delay unlocking.
-        activity = ProcessInfo.processInfo.beginActivity(
+        appNapActivity = ProcessInfo.processInfo.beginActivity(
             options: [.userInitiatedAllowingIdleSystemSleep],
             reason: "Monitoring iPhone proximity")
 
         screen.onLockStateChange = { [weak self] locked in
             guard let self else { return }
-            if !locked {
+            if locked {
+                let ours = self.proximityLockRequestedAt.map { Date().timeIntervalSince($0) < 5 } ?? false
+                self.lockedByUs = ours
+                self.proximityLockRequestedAt = nil
+                if !ours { self.note("Locked (not by ProximityLock, won't auto-unlock)") }
+            } else {
                 self.lockedByUs = false
                 self.unlockAttempts = 0
+                self.note("Unlocked")
             }
             self.onUpdate?()
         }
@@ -125,14 +151,16 @@ final class ProximityEngine: BluetoothMonitorDelegate {
 
     /// Manual lock from the menu: never auto-unlocked.
     func lockNow() {
-        lockedByUs = false
+        proximityLockRequestedAt = nil
         screen.lock()
     }
 
-    private func lockForProximity() {
-        lockedByUs = true
+    private func lockForProximity(reason: String) {
+        note("Locked: \(reason)")
+        proximityLockRequestedAt = Date()
         unlockAttempts = 0
         lastUnlockAttempt = nil
+        awayEvidence = 0
         screen.lock()
     }
 
@@ -193,7 +221,23 @@ final class ProximityEngine: BluetoothMonitorDelegate {
 
     private func record(_ outcome: ScreenController.UnlockOutcome) {
         lastUnlock = UnlockReport(date: Date(), outcome: outcome)
+        note("Unlock attempt: \(outcome.description)")
         onUpdate?()
+    }
+
+    private func note(_ text: String) {
+        appLog.info("\(text, privacy: .public)")
+        activity.insert(ActivityEntry(date: Date(), text: text), at: 0)
+        if activity.count > 15 { activity.removeLast() }
+    }
+
+    /// Seconds since the last keyboard, mouse or trackpad input.
+    private static var secondsSinceUserInput: TimeInterval {
+        CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: CGEventType(rawValue: ~0)!)
+    }
+
+    private static func format(_ meters: Double?) -> String {
+        meters.map { String(format: "~%.1f m", $0) } ?? "no signal"
     }
 
     private func tick() {
@@ -204,12 +248,36 @@ final class ProximityEngine: BluetoothMonitorDelegate {
 
         let longDistance = estimator.smoothedRSSI(now: now).map { self.distance(forRSSI: $0) }
         let recentDistance = estimator.smoothedRSSI(now: now, within: returnWindow).map { self.distance(forRSSI: $0) }
+        let signalAge = now.timeIntervalSince(lastSignal)
+        let config = settings.proximityConfig
+        let inUse = settings.dontLockWhileInUse && !screen.isLocked && Self.secondsSinceUserInput < inUseThreshold
+
         let action = policy.update(distance: longDistance, recentDistance: recentDistance,
-                                   signalAge: now.timeIntervalSince(lastSignal),
-                                   now: now, config: settings.proximityConfig)
+                                   signalAge: signalAge, now: now, config: config, suppressLock: inUse)
+
+        // Log once per streak when activity prevents a lock.
+        let wouldBeFar = (longDistance.map { $0 > config.lockDistance } ?? false)
+            || (config.signalLossTimeout.map { signalAge >= $0 } ?? false)
+        if inUse && wouldBeFar && policy.zone != .away {
+            if !lockSuppressedLogged { note("Not locking: Mac in use (iPhone \(Self.format(longDistance)))") }
+            lockSuppressedLogged = true
+        } else {
+            lockSuppressedLogged = false
+        }
 
         if action == .lock, !screen.isLocked {
-            lockForProximity()
+            let signalLost = config.signalLossTimeout.map { signalAge >= $0 } ?? false
+            lockForProximity(reason: signalLost
+                ? "no signal for \(Int(signalAge)) s"
+                : "iPhone \(Self.format(longDistance)) (limit \(String(format: "%.1f", config.lockDistance)) m)")
+        }
+
+        // Evidence that you really left, gathered while locked. Uses the short
+        // window: the 6 s median lags, and would keep "seeing" you far for a few
+        // seconds after a lock caused by a brief dip.
+        let farRightNow = recentDistance.map { $0 > config.lockDistance } ?? (signalAge >= 5)
+        if screen.isLocked, lockedByUs, farRightNow {
+            awayEvidence += 1
         }
 
         // Unlocking is level-triggered (not just on the away -> near edge) so a
@@ -220,6 +288,7 @@ final class ProximityEngine: BluetoothMonitorDelegate {
 
     private func tryAutoUnlock(now: Date) {
         guard settings.autoUnlock, screen.isLocked, lockedByUs, !screen.isUnlocking,
+              awayEvidence >= requiredAwayEvidence,
               unlockAttempts < maxUnlockAttempts,
               lastUnlockAttempt.map({ now.timeIntervalSince($0) > 6 }) ?? true else { return }
         guard let password = unlockPassword else {
@@ -228,6 +297,7 @@ final class ProximityEngine: BluetoothMonitorDelegate {
         }
         unlockAttempts += 1
         lastUnlockAttempt = now
+        note("iPhone back, unlocking (attempt \(unlockAttempts))")
         screen.unlock(password: password) { [weak self] outcome in
             guard let self else { return }
             self.record(outcome)

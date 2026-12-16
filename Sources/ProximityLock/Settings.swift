@@ -15,6 +15,7 @@ final class Settings {
         static let rssiAtOneMeter = "rssiAtOneMeter"
         static let pathLossExponent = "pathLossExponent"
         static let autoUnlock = "autoUnlock"
+        static let dontLockWhileInUse = "dontLockWhileInUse"
     }
 
     init() {
@@ -26,6 +27,7 @@ final class Settings {
             Key.rssiAtOneMeter: -59.0,   // typical iPhone; use "Calibrate" to measure yours
             Key.pathLossExponent: 2.5,   // indoor environment
             Key.autoUnlock: false,
+            Key.dontLockWhileInUse: true,
         ])
     }
 
@@ -80,6 +82,13 @@ final class Settings {
     var autoUnlock: Bool {
         get { defaults.bool(forKey: Key.autoUnlock) }
         set { defaults.set(newValue, forKey: Key.autoUnlock) }
+    }
+
+    /// Skip locking while there was keyboard/mouse input in the last few seconds:
+    /// if you're typing, you're at the Mac, whatever the Bluetooth signal says.
+    var dontLockWhileInUse: Bool {
+        get { defaults.bool(forKey: Key.dontLockWhileInUse) }
+        set { defaults.set(newValue, forKey: Key.dontLockWhileInUse) }
     }
 
     var proximityConfig: ProximityConfig {

@@ -59,13 +59,23 @@ public struct ProximityPolicy {
     ///   - recentDistance: estimate over a shorter window, used to notice quickly
     ///     that you came back. Defaults to `distance`.
     ///   - signalAge: seconds since the phone was last heard from.
+    ///   - suppressLock: someone is using the Mac right now; never lock, and
+    ///     restart the lock delay.
     public mutating func update(distance: Double?, recentDistance: Double? = nil, signalAge: TimeInterval,
-                                now: Date, config: ProximityConfig) -> ProximityAction {
+                                now: Date, config: ProximityConfig, suppressLock: Bool = false) -> ProximityAction {
         let signalLost = config.signalLossTimeout.map { signalAge >= $0 } ?? false
         let returnDistance = recentDistance ?? distance
         let closeEnough = !signalLost && (returnDistance.map { $0 <= config.unlockDistance } ?? false)
-        // Coming back wins over a stale long-window "too far".
-        let tooFar = !closeEnough && (distance.map { $0 > config.lockDistance } ?? false)
+        // Coming back wins over a stale long-window "too far", and both windows
+        // must agree you're far before locking.
+        let tooFar = !closeEnough
+            && (distance.map { $0 > config.lockDistance } ?? false)
+            && (recentDistance.map { $0 > config.lockDistance } ?? true)
+
+        if (signalLost || tooFar) && suppressLock {
+            farSince = nil
+            return .none
+        }
 
         if signalLost || tooFar {
             let since = farSince ?? now
