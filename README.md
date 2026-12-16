@@ -58,6 +58,9 @@ If you'd rather make the certificate by hand: **Keychain Access › Certificate 
 Safety rules:
 
 - It auto-unlocks **only if ProximityLock caused the lock**. A lock you start yourself (Ctrl-⌘-Q, hot corner, closing the lid) is never undone.
+- **It only unlocks after you were really gone.** While locked, the phone has to be measured away for at least 5 s. A lock caused by a brief signal dip, with the phone still next to you, stays locked until you unlock it yourself.
+- **It never locks while you're using the Mac.** Any keyboard, mouse or trackpad input in the last 10 s holds off locking, whatever the Bluetooth signal says. You can turn this off with **Don't Lock While I'm Using the Mac**.
+- It counts a lock as its own only if the screen locks within 5 s of its request. A lock from idle, the screensaver or the lid is never auto-unlocked.
 - **At most 2 unlock attempts** per lock, 6 s apart. The second attempt covers keystrokes lost while the display wakes, and a problem never turns into a string of failed password attempts.
 - **Lock Now** from the menu is treated as a manual lock and is never auto-unlocked.
 - 10 second grace period after launch, after wake from sleep, and after changing the device. No decisions are made then, while Bluetooth reconnects.
@@ -76,6 +79,7 @@ Safety rules:
   - *Accessibility permission missing*: remove ProximityLock from Privacy & Security › Accessibility with **–**, then add it back. This happens after any rebuild with an ad-hoc signature; see the signing step above.
   - *Password typed but the Mac stayed locked*: set the password again with **Change Login Password…**. Also check that the lock screen uses the same keyboard layout as your desktop.
   - No *Last unlock* line after you come back: the phone wasn't measured as close enough. Recalibrate, or raise the lock distance; you're "back" at 70 % of it.
+  - **Recent Activity** in the menu shows each lock and unlock with its reason (distance, signal lost, Mac in use).
   - Logs: `log stream --predicate 'subsystem == "dev.personal.ProximityLock"'`
 - **Keychain prompt on launch.** That happens after a rebuild changes the signature. Click *Always Allow*. The password is read at launch, while you are at the Mac, so the prompt never appears behind the lock screen.
 

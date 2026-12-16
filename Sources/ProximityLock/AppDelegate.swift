@@ -28,6 +28,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let distanceMenu = NSMenu()
     private let delayMenu = NSMenu()
     private let signalLossMenu = NSMenu()
+    private let inUseItem = NSMenuItem(title: "Don't Lock While I'm Using the Mac", action: #selector(toggleInUse), keyEquivalent: "")
+    private let activityMenu = NSMenu()
     private let calibrateItem = NSMenuItem(title: "Calibrate at 1 Meter…", action: #selector(calibrate), keyEquivalent: "")
     private let autoUnlockItem = NSMenuItem(title: "Unlock When I Return", action: #selector(toggleAutoUnlock), keyEquivalent: "")
     private let passwordItem = NSMenuItem(title: "Set Login Password…", action: #selector(setPassword), keyEquivalent: "")
@@ -106,6 +108,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         lossItem.submenu = signalLossMenu
         menu.addItem(lossItem)
 
+        inUseItem.target = self
+        menu.addItem(inUseItem)
         calibrateItem.target = self
         menu.addItem(calibrateItem)
         menu.addItem(.separator())
@@ -119,6 +123,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         lastUnlockItem.isEnabled = false
         menu.addItem(lastUnlockItem)
         menu.addItem(.separator())
+
+        let activityItem = NSMenuItem(title: "Recent Activity", action: nil, keyEquivalent: "")
+        activityMenu.autoenablesItems = false
+        activityItem.submenu = activityMenu
+        menu.addItem(activityItem)
 
         let lockItem = NSMenuItem(title: "Lock Now", action: #selector(lockNow), keyEquivalent: "l")
         lockItem.target = self
@@ -192,6 +201,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             lastUnlockItem.isHidden = true
         }
         testUnlockItem.isEnabled = settings.autoUnlock
+        inUseItem.state = settings.dontLockWhileInUse ? .on : .off
+
+        activityMenu.removeAllItems()
+        if engine.activity.isEmpty {
+            let empty = NSMenuItem(title: "Nothing yet", action: nil, keyEquivalent: "")
+            empty.isEnabled = false
+            activityMenu.addItem(empty)
+        }
+        for entry in engine.activity {
+            let time = DateFormatter.localizedString(from: entry.date, dateStyle: .none, timeStyle: .medium)
+            let item = NSMenuItem(title: "\(time)  \(entry.text)", action: nil, keyEquivalent: "")
+            item.isEnabled = false
+            activityMenu.addItem(item)
+        }
 
         enabledItem.state = settings.enabled ? .on : .off
         deviceItem.title = "iPhone: \(settings.deviceName ?? (s.hasDevice ? "Selected" : "Choose…"))"
@@ -294,6 +317,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     // MARK: - Actions
+
+    @objc private func toggleInUse() {
+        settings.dontLockWhileInUse.toggle()
+        engine.settingsChanged()
+    }
 
     @objc private func toggleEnabled() {
         settings.enabled.toggle()
