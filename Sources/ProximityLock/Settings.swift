@@ -21,6 +21,7 @@ final class Settings {
         static let dontLockWhileInUse = "dontLockWhileInUse"
         static let dontLockWhileScreenKeptAwake = "dontLockWhileScreenKeptAwake"
         static let unlockWindowMinutes = "unlockWindowMinutes"
+        static let notifyOnLock = "notifyOnLock"
     }
 
     init() {
@@ -35,6 +36,7 @@ final class Settings {
             Key.dontLockWhileInUse: true,
             Key.dontLockWhileScreenKeptAwake: true,
             Key.unlockWindowMinutes: 30.0, // 0 = no limit
+            Key.notifyOnLock: false,
         ])
     }
 
@@ -159,6 +161,12 @@ final class Settings {
     var unlockWindowMinutes: Double? {
         get { let v = defaults.double(forKey: Key.unlockWindowMinutes); return v > 0 ? v : nil }
         set { defaults.set(newValue ?? 0, forKey: Key.unlockWindowMinutes) }
+    }
+
+    /// Post a notification when ProximityLock locks the Mac, or can't unlock it.
+    var notifyOnLock: Bool {
+        get { defaults.bool(forKey: Key.notifyOnLock) }
+        set { defaults.set(newValue, forKey: Key.notifyOnLock) }
     }
 
     var unlockGateConfig: AutoUnlockGate.Config {

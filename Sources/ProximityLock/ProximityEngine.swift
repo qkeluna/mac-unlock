@@ -44,6 +44,7 @@ final class ProximityEngine: BluetoothMonitorDelegate {
     let settings: Settings
     let bluetooth = BluetoothMonitor()
     let screen = ScreenController()
+    let notifier = Notifier()
 
     /// Called (on the main thread) after every tick and state change.
     var onUpdate: (() -> Void)?
@@ -276,10 +277,33 @@ final class ProximityEngine: BluetoothMonitorDelegate {
         screen.lock()
     }
 
-    private func lockForProximity(reason: String) {
+    /// - reason: short, for the activity log.
+    /// - notice: a sentence for the notification.
+    private func lockForProximity(reason: String, notice: String) {
         note("Locked: \(reason)")
         gate.proximityLockRequested(at: Date())
         screen.lock()
+        guard settings.notifyOnLock else { return }
+        var body = notice
+        if settings.autoUnlock, unlockPassword != nil {
+            body += " It unlocks when you come back."
+        }
+        notifier.remove([.unlockFailed])
+        notifier.post(.locked, title: "Mac locked", body: body)
+    }
+
+    /// Sentence for the lock notification.
+    private func lockNotice(signalLost: Bool, signalAge: TimeInterval, distance: Double?, limit: Double) -> String {
+        let single = tracks.count == 1 ? tracks.keys.first.map { name(for: $0) } : nil
+        if signalLost {
+            return "No signal from \(single ?? "any of your devices") for \(Int(signalAge)) seconds."
+        }
+        let away = Self.format(distance)
+        let limitText = String(format: "%.1f m", limit)
+        if let single {
+            return "\(single) was \(away) away (limit \(limitText))."
+        }
+        return "All your devices were away; the nearest was \(away) (limit \(limitText))."
     }
 
     /// A password was (re)entered and verified in the menu.
@@ -407,6 +431,18 @@ final class ProximityEngine: BluetoothMonitorDelegate {
         graceUntil = max(graceUntil, Date().addingTimeInterval(seconds))
     }
 
+    /// Tells you why the Mac is still locked when you're back.
+    private func notifyUnlockFailed(_ outcome: ScreenController.UnlockOutcome) {
+        guard settings.notifyOnLock else { return }
+        let fix: String
+        switch outcome {
+        case .wrongPassword, .noPassword: fix = "Set your login password again in ProximityLock."
+        case .noPermission: fix = "Re-add ProximityLock under Privacy & Security › Accessibility."
+        default: fix = "Unlock with your password or Touch ID."
+        }
+        notifier.post(.unlockFailed, title: "Couldn't unlock automatically", body: "\(outcome.description). \(fix)")
+    }
+
     private func record(_ outcome: ScreenController.UnlockOutcome) {
         lastUnlock = UnlockReport(date: Date(), outcome: outcome)
         note("Unlock attempt: \(outcome.description)")
@@ -471,9 +507,12 @@ final class ProximityEngine: BluetoothMonitorDelegate {
 
         if action == .lock, !screen.isLocked {
             let signalLost = config.signalLossTimeout.map { signalAge >= $0 } ?? false
-            lockForProximity(reason: signalLost
-                ? "no signal for \(Int(signalAge)) s"
-                : "\(proximityText(longDistance)) (limit \(String(format: "%.1f", config.lockDistance)) m)")
+            lockForProximity(
+                reason: signalLost
+                    ? "no signal for \(Int(signalAge)) s"
+                    : "\(proximityText(longDistance)) (limit \(String(format: "%.1f", config.lockDistance)) m)",
+                notice: lockNotice(signalLost: signalLost, signalAge: signalAge,
+                                   distance: longDistance, limit: config.lockDistance))
         }
 
         // Evidence that you really left, gathered while locked. Uses the short
@@ -522,6 +561,7 @@ final class ProximityEngine: BluetoothMonitorDelegate {
         guard let password = unlockPassword else {
             gate.close()
             record(.noPassword)
+            notifyUnlockFailed(.noPassword)
             return
         }
         note("\(returningName) back, unlocking (attempt \(gate.attempts))")
@@ -529,12 +569,22 @@ final class ProximityEngine: BluetoothMonitorDelegate {
             guard let self else { return }
             self.record(outcome)
             switch outcome {
+            case .unlocked:
+                // You're back and the Mac is open: the lock notice has served its purpose.
+                self.notifier.remove([.locked, .unlockFailed])
             case .wrongPassword:
                 self.gate.close()
                 self.rejectPassword()
-            case .noPermission, .notOnConsole:
+                self.notifyUnlockFailed(outcome)
+            case .noPermission:
                 // Won't fix itself within this lock; don't burn the second attempt.
                 self.gate.close()
+                self.notifyUnlockFailed(outcome)
+            case .notOnConsole:
+                self.gate.close()
+            case .stillLocked:
+                // Only once the last attempt failed.
+                if self.gate.attempts >= self.settings.unlockGateConfig.maxAttempts { self.notifyUnlockFailed(outcome) }
             default:
                 break
             }

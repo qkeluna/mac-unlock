@@ -50,6 +50,7 @@ If you'd rather make the certificate by hand: **Keychain Access › Certificate 
    - Grant **Accessibility** permission in System Settings › Privacy & Security › Accessibility, so the app can type into the lock screen.
    - Click **Test Unlock (locks for 6 s)**. It locks the Mac, waits, and unlocks it, then shows the result under *Last unlock* in the menu.
 6. Optional: turn on **Launch at Login**. This works only when the app is in /Applications.
+7. Optional: turn on **Notify When It Locks**. When ProximityLock locks the Mac because you walked away, a silent notification says why, for example "Alex's iPhone was ~4.2 m away (limit 2.0 m)". It waits in Notification Center for when you're back. If auto-unlock then fails (password changed, Accessibility permission lost), a second notification says what to fix. A successful auto-unlock clears both. Click a notification to open Settings.
 
 ## Settings window
 
@@ -104,6 +105,7 @@ Safety rules:
 
 - RSSI distance is an *estimate*, typically ±1 m indoors. Your body between the phone and the Mac can cost 5–10 dB. For a reliable lock when you walk away, use **2–3 m** with a **5–10 s delay**.
 - If it locks while you're sitting at the desk, open **Settings…** and watch the graph while you work: if your line touches the red one, increase the distance or the delay, or recalibrate.
+- If the Mac locked and you don't know why, turn on **Notify When It Locks**, or check **Recent Activity**.
 - If it takes too long to lock, shorten the delay or the **When Signal Is Lost** timeout.
 
 ## Troubleshooting
