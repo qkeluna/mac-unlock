@@ -36,8 +36,10 @@ If you'd rather make the certificate by hand: **Keychain Access › Certificate 
 ## Setup
 
 1. **Allow Bluetooth** when macOS asks.
-2. Unlock your iPhone and hold it next to the Mac. Open the menu, go to **iPhone: Choose…**, and pick your phone. It is usually the strongest signal at the top. Until your phone connects it may show up as "Unnamed Apple device"; after you select it, it gets its real name (for example "Alex's iPhone").
-3. **Calibrate Distance…** (two steps, about 30 s; locking is paused meanwhile):
+2. Unlock your iPhone and hold it next to the Mac. Open the menu, go to **Device: Choose your iPhone…**, and pick your phone. It is usually the strongest signal at the top. Until your phone connects it may show up as "Unnamed Apple device"; after you select it, it gets its real name (for example "Alex's iPhone").
+
+   Optional: tick up to two more devices you carry, such as an Apple Watch (see [Several devices](#several-devices)).
+3. **Calibrate Distance…** (two steps, about 30 s; locking is paused meanwhile). With several devices, calibrate each one; the wizard asks which:
    1. Put the phone 1 m away and measure.
    2. Move it farther, ideally to about your lock distance, pick that distance (2–5 m) and measure again.
 
@@ -49,12 +51,24 @@ If you'd rather make the certificate by hand: **Keychain Access › Certificate 
    - Click **Test Unlock (locks for 6 s)**. It locks the Mac, waits, and unlocks it, then shows the result under *Last unlock* in the menu.
 6. Optional: turn on **Launch at Login**. This works only when the app is in /Applications.
 
+## Several devices
+
+You can tick up to 3 devices in the device menu, for example your iPhone **and** your Apple Watch:
+
+- You count as **nearby while any of them is near**. The Mac locks only once **all** of them are beyond the lock distance (or silent for the signal-lost timeout).
+- **Any** device coming back counts as you coming back, for auto-unlock.
+- Each device has its own signal history and **its own calibration**. A Watch transmits much more weakly than a phone, so one shared calibration would make it look meters farther away than it is. A device that was never calibrated uses the shared defaults; the wizard marks it *not calibrated*.
+- The menu lists every device with its distance; the header names the nearest one.
+
+Leaving a second device at your desk, such as an iPad, keeps the Mac from ever locking, so only pick devices you carry. Some Apple Watches don't accept a Bluetooth connection from the Mac; the app then follows the Watch's advertisements instead, which arrive less often, so its readings are coarser.
+
 ## How it works
 
 | Piece | What it does |
 | --- | --- |
-| `BluetoothMonitor` | Keeps a GATT connection to the chosen phone and reads its RSSI every second, even when the phone is locked in your pocket. It scans for advertisements only while the phone is disconnected or the device picker is open, which saves battery. If the phone goes out of range, a pending connection reconnects automatically when it comes back. |
+| `BluetoothMonitor` | Keeps a GATT connection to each chosen device and reads its RSSI every second, even when the phone is locked in your pocket. It scans for advertisements only while a device is disconnected or the device picker is open, which saves battery. If a device goes out of range, a pending connection reconnects automatically when it comes back. |
 | `DistanceEstimator` | Takes the **median** RSSI to reject spikes, then converts it to meters using the log-distance path-loss model: `d = 10^((RSSI@1m − RSSI) / (10·n))`, where the reference and *n* come from calibration (defaults: −59 dBm and 2.5). `TwoPointCalibration` fits both from the two measurements. It rejects a far point that isn't clearly weaker and limits *n* to a realistic 1.6–4.5. Leaving is judged over a 6 s window, which is conservative. Returning is judged over 2.5 s, so it reacts quickly. |
+| `DeviceReading` | With several devices, turns each one's distance into one reading: you are as near as your nearest device. |
 | `ProximityPolicy` | Locks when the phone stays beyond the lock distance for the lock delay, or when no signal arrives for the signal-lost timeout. It counts the phone as back inside **70 %** of the lock distance (at least 0.75 m). That gap stops the Mac flapping between locked and unlocked at the boundary. Locking fires only on the near → away transition, so if you unlock by hand while the phone is away, the Mac isn't re-locked right away. |
 | `ScreenController` | Locks with `SACLockScreenImmediate`, falling back to `pmset displaysleepnow`. To unlock, it first waits until the display is actually on, then taps Shift to focus the password field and clears the field. It types the password as real key presses for your current keyboard layout, presses Return, and checks that the Mac unlocked. Before typing, it confirms that the lock screen is really showing. |
 | App Nap | Turned off for this app. A menu bar app has no windows, so macOS would otherwise throttle its timers while the screen is locked, which is exactly when unlocking needs them. |
@@ -97,7 +111,7 @@ ProximityLock is built to be close to invisible to the rest of the system:
 
 - **One timer.** A single 1 s tick polls the phone and makes decisions. It is tolerance-tagged, so macOS can batch it with other wakeups. When the app is paused, has no phone chosen, or Bluetooth is off, the tick drops to every 5 s and App Nap is allowed again.
 - **Little Bluetooth work.** While the phone is connected there is no scanning at all, just one signal-strength read per second on the existing connection. Advertisement packets from other nearby devices are dropped immediately unless the device picker is open.
-- **Bounded memory.** The app keeps 6 s of signal samples, 15 activity entries, and a device list that exists only while the picker is open.
+- **Bounded memory.** The app keeps 6 s of signal samples per device (at most 3), 15 activity entries, and a device list that exists only while the picker is open.
 - **The menu does no work while closed.** Its contents update only while it is open; the menu bar icon and tooltip are redrawn only when they change.
 
 CI launches the app on every push and fails if it averages more than 1 % CPU or uses more than 60 MB of memory (`scripts/measure-resources.sh`). You can run the same check on your Mac:
@@ -120,7 +134,8 @@ swift build                   # debug build (run the .app from build-app.sh for 
 ```
 
 ```
-Sources/ProximityCore/    pure logic, unit-tested (DistanceEstimator, ProximityPolicy)
+Sources/ProximityCore/    pure logic, unit-tested (DistanceEstimator, ProximityPolicy, DeviceReading,
+                          AutoUnlockGate, TwoPointCalibration)
 Sources/ProximityLock/    the app (AppKit menu, CoreBluetooth, lock/unlock, keychain)
 Support/Info.plist        bundle metadata: LSUIElement (no Dock icon), Bluetooth usage string
 Support/AppIcon.icns      app icon; Support/MenuBarIcons/ holds the menu bar template icons

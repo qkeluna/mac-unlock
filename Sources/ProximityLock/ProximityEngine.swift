@@ -4,16 +4,31 @@ import ProximityCore
 
 /// Glues Bluetooth readings, the proximity policy and the screen controller together.
 final class ProximityEngine: BluetoothMonitorDelegate {
-    struct Status: Equatable {
-        var bluetoothState: CBManagerState
-        var hasDevice: Bool
+    struct DeviceStatus: Equatable {
+        var id: UUID
+        var name: String
         var isConnected: Bool
         var rssi: Double?
         var distance: Double?
         var secondsSinceSignal: TimeInterval
+    }
+
+    struct Status: Equatable {
+        var bluetoothState: CBManagerState
+        /// The chosen devices, in the order they were picked.
+        var devices: [DeviceStatus]
+        /// You are as near as your nearest device.
+        var distance: Double?
         var zone: ProximityZone
         var isLocked: Bool
         var enabled: Bool
+
+        var hasDevice: Bool { !devices.isEmpty }
+
+        /// The device with the strongest claim that you're here.
+        var nearest: DeviceStatus? {
+            devices.min { ($0.distance ?? .infinity, $0.secondsSinceSignal) < ($1.distance ?? .infinity, $1.secondsSinceSignal) }
+        }
     }
 
     struct ActivityEntry {
@@ -33,12 +48,21 @@ final class ProximityEngine: BluetoothMonitorDelegate {
     /// Called (on the main thread) after every tick and state change.
     var onUpdate: (() -> Void)?
 
-    /// Long window: decides that you left. Short window: notices you're back.
-    private let estimator = DistanceEstimator(window: 6)
+    /// Signal history of one chosen device. Each device has its own: their
+    /// signals can't be mixed (a Watch is much weaker than a phone at the same
+    /// distance), so each is turned into a distance with its own calibration first.
+    private final class Track {
+        /// Long window: decides that you left. Short window: notices you're back.
+        let estimator = DistanceEstimator(window: 6)
+        var lastSignal = Date()
+        var knownName: String?
+        init(knownName: String?) { self.knownName = knownName }
+    }
+
+    private var tracks: [UUID: Track] = [:]
     private let returnWindow: TimeInterval = 2.5
 
     private var policy = ProximityPolicy()
-    private var lastSignal = Date()
     /// No decisions before this time (app launch, wake from sleep, settings change).
     private var graceUntil = Date().addingTimeInterval(10)
     private var timer: Timer?
@@ -65,19 +89,16 @@ final class ProximityEngine: BluetoothMonitorDelegate {
 
     private(set) var lastUnlock: UnlockReport?
 
-    private lazy var knownDeviceName: String? = settings.deviceName
-
     /// Raw samples being collected for one calibration step.
     private var measurement: (samples: [Int], completion: ([Int]) -> Void)?
-    /// True for the whole calibration wizard. Lock decisions pause, so carrying
-    /// the phone to the second point doesn't lock the Mac midway.
-    private var calibrationSession = false
+    /// The device being calibrated, for the whole calibration wizard. Lock
+    /// decisions pause, so carrying it to the second point doesn't lock the Mac midway.
+    private(set) var calibratingDevice: UUID?
 
     init(settings: Settings) {
         self.settings = settings
         bluetooth.delegate = self
-        bluetooth.targetID = settings.deviceID
-
+        syncDevices()
 
         screen.onLockStateChange = { [weak self] locked in
             guard let self else { return }
@@ -105,18 +126,17 @@ final class ProximityEngine: BluetoothMonitorDelegate {
         }
         wsnc.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
             // Readings from before sleep are stale; give Bluetooth time to reconnect.
-            self?.estimator.reset()
+            self?.resetSignals()
             self?.policy.resetTimers()
-            self?.lastSignal = Date()
             self?.startGracePeriod(10)
         }
 
         updateActivityLevel()
     }
 
-    /// Monitoring is running: a phone is chosen, Bluetooth is on and it's enabled.
+    /// Monitoring is running: a device is chosen, Bluetooth is on and it's enabled.
     private var isMonitoring: Bool {
-        settings.enabled && settings.deviceID != nil && bluetooth.state == .poweredOn
+        settings.enabled && !tracks.isEmpty && bluetooth.state == .poweredOn
     }
 
     /// One shared timer drives everything (RSSI polling, decisions, the menu).
@@ -149,31 +169,80 @@ final class ProximityEngine: BluetoothMonitorDelegate {
 
     var status: Status {
         let now = Date()
-        let rssi = estimator.smoothedRSSI(now: now)
+        let devices = settings.deviceIDs.compactMap { id -> DeviceStatus? in
+            guard let track = tracks[id] else { return nil }
+            let rssi = track.estimator.smoothedRSSI(now: now)
+            return DeviceStatus(
+                id: id,
+                name: name(for: id),
+                isConnected: bluetooth.isConnected(id),
+                rssi: rssi,
+                distance: rssi.map { self.distance(forRSSI: $0, device: id) },
+                secondsSinceSignal: now.timeIntervalSince(track.lastSignal))
+        }
         return Status(
             bluetoothState: bluetooth.state,
-            hasDevice: settings.deviceID != nil,
-            isConnected: bluetooth.isConnected,
-            rssi: rssi,
-            distance: rssi.map { self.distance(forRSSI: $0) },
-            secondsSinceSignal: now.timeIntervalSince(lastSignal),
+            devices: devices,
+            distance: devices.compactMap(\.distance).min(),
             zone: policy.zone,
             isLocked: screen.isLocked,
             enabled: settings.enabled
         )
     }
 
-    func selectDevice(_ device: DiscoveredDevice?) {
-        settings.deviceID = device?.id
-        settings.deviceName = device?.name
-        knownDeviceName = device?.name
-        bluetooth.targetID = device?.id
-        estimator.reset()
+    /// Best known name for a chosen device.
+    func name(for id: UUID) -> String {
+        bluetooth.name(for: id) ?? settings.deviceName(for: id) ?? "Device \(id.uuidString.prefix(8))"
+    }
+
+    func isChosen(_ id: UUID) -> Bool { tracks[id] != nil }
+
+    /// Adds a device to the ones that count as "you", or removes it.
+    /// Returns false when it can't be added because the limit is reached.
+    @discardableResult
+    func toggleDevice(_ id: UUID, name: String?) -> Bool {
+        var ids = settings.deviceIDs
+        if let index = ids.firstIndex(of: id) {
+            ids.remove(at: index)
+            note("Stopped tracking \(self.name(for: id))")
+        } else {
+            guard ids.count < Settings.maxDevices else { return false }
+            ids.append(id)
+            if let name { settings.setDeviceName(name, for: id) }
+            note("Tracking \(self.name(for: id))")
+        }
+        setDevices(ids)
+        return true
+    }
+
+    func removeAllDevices() {
+        setDevices([])
+    }
+
+    private func setDevices(_ ids: [UUID]) {
+        settings.deviceIDs = ids
+        syncDevices()
         policy = ProximityPolicy()
-        lastSignal = Date()
         startGracePeriod(8)
         updateActivityLevel()
         onUpdate?()
+    }
+
+    /// Matches `tracks` and the Bluetooth targets to the saved device list.
+    private func syncDevices() {
+        let ids = settings.deviceIDs
+        tracks = tracks.filter { ids.contains($0.key) }
+        for id in ids where tracks[id] == nil {
+            tracks[id] = Track(knownName: settings.deviceName(for: id))
+        }
+        bluetooth.targetIDs = Set(ids)
+    }
+
+    private func resetSignals() {
+        for track in tracks.values {
+            track.estimator.reset()
+            track.lastSignal = Date()
+        }
     }
 
     func setPickerOpen(_ open: Bool) {
@@ -240,29 +309,28 @@ final class ProximityEngine: BluetoothMonitorDelegate {
         }
     }
 
-    func beginCalibration() {
-        calibrationSession = true
+    func beginCalibration(of device: UUID) {
+        calibratingDevice = device
         onUpdate?()
     }
 
-    /// Ends the wizard. `result` (nil = cancelled) replaces the distance model.
+    /// Ends the wizard. `result` (nil = cancelled) replaces the device's distance model.
     func endCalibration(saving result: TwoPointCalibration.Result?) {
-        calibrationSession = false
-        measurement = nil
-        if let result {
-            settings.rssiAtOneMeter = result.rssiAtOneMeter
-            settings.pathLossExponent = result.pathLossExponent
-            note(String(format: "Calibrated: %.0f dBm at 1 m, fade factor n = %.2f",
-                        result.rssiAtOneMeter, result.pathLossExponent))
+        if let id = calibratingDevice, let result {
+            settings.setCalibration(rssiAtOneMeter: result.rssiAtOneMeter,
+                                    pathLossExponent: result.pathLossExponent, for: id)
+            note(String(format: "Calibrated %@: %.0f dBm at 1 m, fade factor n = %.2f",
+                        name(for: id), result.rssiAtOneMeter, result.pathLossExponent))
         }
-        estimator.reset()
+        calibratingDevice = nil
+        measurement = nil
+        resetSignals()
         policy.resetTimers()
-        lastSignal = Date()
         startGracePeriod(5)
         onUpdate?()
     }
 
-    /// Collects raw RSSI samples for `duration` seconds.
+    /// Collects raw RSSI samples of the device being calibrated for `duration` seconds.
     func measure(duration: TimeInterval = 8, completion: @escaping ([Int]) -> Void) {
         measurement = ([], completion)
         onUpdate?()
@@ -274,33 +342,51 @@ final class ProximityEngine: BluetoothMonitorDelegate {
         }
     }
 
-    var isCalibrating: Bool { calibrationSession || measurement != nil }
+    var isCalibrating: Bool { calibratingDevice != nil || measurement != nil }
     var isMeasuring: Bool { measurement != nil }
 
     // MARK: - BluetoothMonitorDelegate
 
-    func bluetoothMonitor(_ monitor: BluetoothMonitor, didReceiveRSSI rssi: Int) {
-        lastSignal = Date()
-        estimator.add(rssi: rssi)
-        measurement?.samples.append(rssi)
+    func bluetoothMonitor(_ monitor: BluetoothMonitor, didReceiveRSSI rssi: Int, from id: UUID) {
+        guard let track = tracks[id] else { return }
+        track.lastSignal = Date()
+        track.estimator.add(rssi: rssi)
+        if id == calibratingDevice { measurement?.samples.append(rssi) }
         // Cheap string compare per sample; UserDefaults is only written when the name changes.
-        if let name = monitor.targetName, name != knownDeviceName {
-            knownDeviceName = name
-            settings.deviceName = name
+        if let name = monitor.name(for: id), name != track.knownName {
+            track.knownName = name
+            settings.setDeviceName(name, for: id)
         }
     }
 
     func bluetoothMonitorDidChangeState(_ monitor: BluetoothMonitor) {
-        if monitor.state != .poweredOn { lastSignal = Date() } // don't treat "Bluetooth off" as "phone gone"
+        // Don't treat "Bluetooth off" as "devices gone".
+        if monitor.state != .poweredOn { for track in tracks.values { track.lastSignal = Date() } }
         updateActivityLevel()
         onUpdate?()
     }
 
     // MARK: - Private
 
-    private func distance(forRSSI rssi: Double) -> Double {
-        DistanceEstimator.distance(rssi: rssi, rssiAtOneMeter: settings.rssiAtOneMeter,
-                                   pathLossExponent: settings.pathLossExponent)
+    private func distance(forRSSI rssi: Double, device id: UUID) -> Double {
+        let model = settings.calibration(for: id)
+        return DistanceEstimator.distance(rssi: rssi, rssiAtOneMeter: model.rssiAtOneMeter,
+                                          pathLossExponent: model.pathLossExponent)
+    }
+
+    private func reading(for id: UUID, track: Track, now: Date) -> DeviceReading {
+        DeviceReading(
+            distance: track.estimator.smoothedRSSI(now: now).map { distance(forRSSI: $0, device: id) },
+            recentDistance: track.estimator.smoothedRSSI(now: now, within: returnWindow).map { distance(forRSSI: $0, device: id) },
+            signalAge: now.timeIntervalSince(track.lastSignal))
+    }
+
+    /// "Alex's iPhone ~3.2 m" with one device, "nearest device ~3.2 m" with several.
+    private func proximityText(_ meters: Double?) -> String {
+        if tracks.count == 1, let id = tracks.keys.first {
+            return "\(name(for: id)) \(Self.format(meters))"
+        }
+        return "nearest device \(Self.format(meters))"
     }
 
     private func startGracePeriod(_ seconds: TimeInterval) {
@@ -332,12 +418,15 @@ final class ProximityEngine: BluetoothMonitorDelegate {
         defer { onUpdate?() }
         bluetooth.poll()
         let now = Date()
-        guard settings.enabled, settings.deviceID != nil, bluetooth.state == .poweredOn,
+        guard settings.enabled, bluetooth.state == .poweredOn,
               sessionActive, now >= graceUntil, !isCalibrating else { return }
 
-        let longDistance = estimator.smoothedRSSI(now: now).map { self.distance(forRSSI: $0) }
-        let recentDistance = estimator.smoothedRSSI(now: now, within: returnWindow).map { self.distance(forRSSI: $0) }
-        let signalAge = now.timeIntervalSince(lastSignal)
+        // You count as near while any device is near; away once all of them are.
+        let readings = tracks.map { reading(for: $0.key, track: $0.value, now: now) }
+        guard let merged = DeviceReading.nearest(of: readings) else { return }
+        let longDistance = merged.distance
+        let recentDistance = merged.recentDistance
+        let signalAge = merged.signalAge
         let config = settings.proximityConfig
         let wouldBeFar = (longDistance.map { $0 > config.lockDistance } ?? false)
             || (config.signalLossTimeout.map { signalAge >= $0 } ?? false)
@@ -359,7 +448,7 @@ final class ProximityEngine: BluetoothMonitorDelegate {
 
         // Log once per streak when something holds off a lock.
         if let holdReason {
-            if !lockSuppressedLogged { note("Not locking: \(holdReason) (iPhone \(Self.format(longDistance)))") }
+            if !lockSuppressedLogged { note("Not locking: \(holdReason) (\(proximityText(longDistance)))") }
             lockSuppressedLogged = true
         } else {
             lockSuppressedLogged = false
@@ -369,7 +458,7 @@ final class ProximityEngine: BluetoothMonitorDelegate {
             let signalLost = config.signalLossTimeout.map { signalAge >= $0 } ?? false
             lockForProximity(reason: signalLost
                 ? "no signal for \(Int(signalAge)) s"
-                : "iPhone \(Self.format(longDistance)) (limit \(String(format: "%.1f", config.lockDistance)) m)")
+                : "\(proximityText(longDistance)) (limit \(String(format: "%.1f", config.lockDistance)) m)")
         }
 
         // Evidence that you really left, gathered while locked. Uses the short
@@ -386,6 +475,11 @@ final class ProximityEngine: BluetoothMonitorDelegate {
         if policy.zone == .near { tryAutoUnlock(now: now) }
     }
 
+    /// The device that is nearest right now, for the activity log.
+    private var returningName: String {
+        status.nearest?.name ?? "Device"
+    }
+
     private func tryAutoUnlock(now: Date) {
         guard settings.autoUnlock, screen.isLocked, !screen.isUnlocking else { return }
         let decision = gate.decide(now: now, config: settings.unlockGateConfig)
@@ -393,8 +487,8 @@ final class ProximityEngine: BluetoothMonitorDelegate {
             // Explain once per lock why a returning phone didn't unlock the Mac.
             if decision != lastGateRefusal, decision == .windowExpired || decision == .notAwayLongEnough {
                 note(decision == .windowExpired
-                     ? "iPhone back, but the lock is older than the auto-unlock limit"
-                     : "iPhone back, but it wasn't away long enough to auto-unlock")
+                     ? "\(returningName) back, but the lock is older than the auto-unlock limit"
+                     : "\(returningName) back, but it wasn't away long enough to auto-unlock")
             }
             lastGateRefusal = decision
             return
@@ -404,7 +498,7 @@ final class ProximityEngine: BluetoothMonitorDelegate {
             record(.noPassword)
             return
         }
-        note("iPhone back, unlocking (attempt \(gate.attempts))")
+        note("\(returningName) back, unlocking (attempt \(gate.attempts))")
         screen.unlock(password: password) { [weak self] outcome in
             guard let self else { return }
             self.record(outcome)
