@@ -209,6 +209,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if !s.enabled { return ("paused", "Paused") }
 
         let distance = s.distance.map { "~" + Self.format(meters: $0) } ?? "no signal"
+        if let hold = s.holdReason, !s.isLocked { return ("near", "Not locking: \(hold) — \(distance)") }
         switch s.zone {
         case .near:
             let who = single ? "iPhone" : (s.nearest?.name ?? "Device")

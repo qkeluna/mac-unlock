@@ -82,7 +82,7 @@ Leaving a second device at your desk, such as an iPad, keeps the Mac from ever l
 | `BluetoothMonitor` | Keeps a GATT connection to each chosen device and reads its RSSI every second, even when the phone is locked in your pocket. It scans for advertisements only while a device is disconnected or the device picker is open, which saves battery. If a device goes out of range, a pending connection reconnects automatically when it comes back. |
 | `DistanceEstimator` | Takes the **median** RSSI to reject spikes, then converts it to meters using the log-distance path-loss model: `d = 10^((RSSI@1m − RSSI) / (10·n))`, where the reference and *n* come from calibration (defaults: −59 dBm and 2.5). `TwoPointCalibration` fits both from the two measurements. It rejects a far point that isn't clearly weaker and limits *n* to a realistic 1.6–4.5. Leaving is judged over a 6 s window, which is conservative. Returning is judged over 2.5 s, so it reacts quickly. |
 | `DeviceReading` | With several devices, turns each one's distance into one reading: you are as near as your nearest device. |
-| `ProximityPolicy` | Locks when the phone stays beyond the lock distance for the lock delay, or when no signal arrives for the signal-lost timeout. It counts the phone as back inside **70 %** of the lock distance (at least 0.75 m). That gap stops the Mac flapping between locked and unlocked at the boundary. Locking fires only on the near → away transition, so if you unlock by hand while the phone is away, the Mac isn't re-locked right away. |
+| `ProximityPolicy` | Locks when the phone stays beyond the lock distance for the lock delay, or when no signal arrives for the signal-lost timeout. It counts the phone as back inside **70 %** of the lock distance (at least 0.75 m). That gap stops the Mac flapping between locked and unlocked at the boundary. Two rules keep a noisy signal from stalling it: a dip back inside the lock distance of up to 3 s doesn't restart the lock delay, and a phone that stays inside the midpoint of the two distances for 4 s also counts as back (a phone in a pocket often never reads fully close). Locking fires only on the near → away transition, so if you unlock by hand while the phone is away, the Mac isn't re-locked right away; it is armed again as soon as the phone reads inside the lock distance. |
 | `ScreenController` | Locks with `SACLockScreenImmediate`, falling back to `pmset displaysleepnow`. To unlock, it first waits until the display is actually on, then taps Shift to focus the password field and clears the field. It types the password as real key presses for your current keyboard layout, presses Return, and checks that the Mac unlocked. Before typing, it confirms that the lock screen is really showing. |
 | App Nap | Turned off for this app. A menu bar app has no windows, so macOS would otherwise throttle its timers while the screen is locked, which is exactly when unlocking needs them. |
 
@@ -98,7 +98,8 @@ Safety rules:
 - **Fast User Switching:** while another user is on screen, ProximityLock neither locks nor types anything.
 - **At most 2 unlock attempts** per lock, 6 s apart. The second attempt covers keystrokes lost while the display wakes, and a problem never turns into a string of failed password attempts.
 - **Lock Now** from the menu is treated as a manual lock and is never auto-unlocked.
-- 10 second grace period after launch, after wake from sleep, and after changing the device. No decisions are made then, while Bluetooth reconnects.
+- 10 second grace period after launch, after wake from sleep, and after changing the device. The Mac is not locked then, while Bluetooth reconnects. Unlocking still works.
+- **It stays awake to see you come back.** Bluetooth stops when the Mac sleeps. After ProximityLock locks the Mac, with auto-unlock on, it keeps the Mac (not the display) from idle sleep for the auto-unlock time limit, an hour at most. This uses some battery. Closing the lid still puts the Mac to sleep.
 - If Bluetooth itself is turned off, that is not treated as "phone gone".
 
 ## Tuning tips
@@ -114,7 +115,8 @@ Safety rules:
 - **The Mac doesn't unlock.** Use **Test Unlock** and read the *Last unlock* line in the menu:
   - *Accessibility permission missing*: remove ProximityLock from Privacy & Security › Accessibility with **–**, then add it back. This happens after any rebuild with an ad-hoc signature; see the signing step above.
   - *Password typed but the Mac stayed locked*: set the password again with **Change Login Password…**. Also check that the lock screen uses the same keyboard layout as your desktop.
-  - No *Last unlock* line after you come back: the phone wasn't measured as close enough. Recalibrate, or raise the lock distance; you're "back" at 70 % of it.
+  - No *Last unlock* line after you come back: the phone wasn't measured as close enough. Recalibrate, or raise the lock distance; you're "back" at 70 % of it, or after 4 s inside 85 % of it.
+- **The Mac doesn't lock.** The menu's status line says why when something holds it off, for example *Not locking: Mac in use*. Otherwise watch the graph in **Settings…**: the line has to stay above the red one for the lock delay.
   - **Recent Activity** in the menu shows each lock and unlock with its reason (distance, signal lost, Mac in use), and for a lock how long there had been no keyboard or mouse input.
   - Logs: `log stream --predicate 'subsystem == "dev.personal.ProximityLock"'`
 - **Keychain prompt on launch.** That happens after a rebuild changes the signature. Click *Always Allow*. The password is read at launch, while you are at the Mac, so the prompt never appears behind the lock screen.
