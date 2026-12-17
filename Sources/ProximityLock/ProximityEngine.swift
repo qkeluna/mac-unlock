@@ -22,6 +22,8 @@ final class ProximityEngine: BluetoothMonitorDelegate {
         var zone: ProximityZone
         var isLocked: Bool
         var enabled: Bool
+        /// The phone seems away but something holds the lock off, e.g. "Mac in use".
+        var holdReason: String?
 
         var hasDevice: Bool { !devices.isEmpty }
 
@@ -89,6 +91,8 @@ final class ProximityEngine: BluetoothMonitorDelegate {
     private(set) var passwordRejected = false
 
     private var lockSuppressedLogged = false
+    /// Why the last tick didn't lock although the phone seemed away.
+    private var holdReason: String?
 
     private(set) var activity: [ActivityEntry] = []
     /// Cached so the keychain is never read while the Mac is locked.
@@ -113,8 +117,12 @@ final class ProximityEngine: BluetoothMonitorDelegate {
                 self.lastGateRefusal = nil
                 let ours = self.gate.screenLocked(at: Date(), config: self.settings.unlockGateConfig)
                 if !ours { self.note("Locked (not by ProximityLock, won't auto-unlock)") }
+                if ours { self.holdAwakeForUnlock() }
             } else {
                 self.gate.screenUnlocked()
+                // Unlocked by hand while the phone still reads away: arm again.
+                self.policy.screenUnlocked()
+                self.screen.releaseAwake()
                 self.note("Unlocked")
             }
             self.onUpdate?()
@@ -193,7 +201,8 @@ final class ProximityEngine: BluetoothMonitorDelegate {
             distance: devices.compactMap(\.distance).min(),
             zone: policy.zone,
             isLocked: screen.isLocked,
-            enabled: settings.enabled
+            enabled: settings.enabled,
+            holdReason: holdReason
         )
     }
 
@@ -288,6 +297,15 @@ final class ProximityEngine: BluetoothMonitorDelegate {
         }
         notifier.remove([.unlockFailed])
         notifier.post(.locked, title: "Mac locked", body: body)
+    }
+
+    /// Bluetooth stops when the Mac goes to sleep, so a sleeping Mac can't see
+    /// you come back. After our own lock, keep it awake (the display still
+    /// sleeps) for as long as an auto-unlock is possible, an hour at most.
+    private func holdAwakeForUnlock() {
+        guard settings.autoUnlock, unlockPassword != nil else { return }
+        let window = settings.unlockWindowMinutes.map { $0 * 60 } ?? 3600
+        screen.holdAwake(for: min(window, 3600))
     }
 
     /// Sentence for the lock notification.
@@ -463,11 +481,20 @@ final class ProximityEngine: BluetoothMonitorDelegate {
         let now = Date()
         recordHistory(now: now)
         guard settings.enabled, bluetooth.state == .poweredOn,
-              sessionActive, now >= graceUntil, !isCalibrating else { return }
+              sessionActive, !isCalibrating else {
+            holdReason = nil
+            return
+        }
+        // Right after launch or wake the readings are thin: don't lock on them.
+        // Unlocking still runs, so coming back to a sleeping Mac isn't delayed.
+        let inGrace = now < graceUntil
 
         // You count as near while any device is near; away once all of them are.
         let readings = tracks.map { reading(for: $0.key, track: $0.value, now: now) }
-        guard let merged = DeviceReading.nearest(of: readings) else { return }
+        guard let merged = DeviceReading.nearest(of: readings) else {
+            holdReason = nil
+            return
+        }
         let longDistance = merged.distance
         let recentDistance = merged.recentDistance
         let signalAge = merged.signalAge
@@ -479,7 +506,7 @@ final class ProximityEngine: BluetoothMonitorDelegate {
         // asks IOKit, so it only runs when a lock is actually on the table.
         var holdReason: String?
         var idle: TimeInterval?
-        if !screen.isLocked, wouldBeFar, policy.zone != .away {
+        if !inGrace, !screen.isLocked, wouldBeFar, policy.zone != .away {
             let secondsIdle = ScreenController.secondsSinceUserInput()
             idle = secondsIdle
             // You count as using the Mac while your last input is more recent
@@ -493,7 +520,8 @@ final class ProximityEngine: BluetoothMonitorDelegate {
 
         let action = policy.update(distance: longDistance, recentDistance: recentDistance,
                                    signalAge: signalAge, now: now, config: config,
-                                   suppressLock: holdReason != nil)
+                                   suppressLock: holdReason != nil || inGrace)
+        self.holdReason = holdReason
 
         // Log once per streak when something holds off a lock.
         if let holdReason {

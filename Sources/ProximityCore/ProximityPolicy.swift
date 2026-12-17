@@ -26,12 +26,28 @@ public struct ProximityConfig: Equatable {
     public var lockDelay: TimeInterval
     /// Lock when no Bluetooth signal was received for this long (seconds); nil = never.
     public var signalLossTimeout: TimeInterval?
+    /// A dip back inside the lock distance shorter than this doesn't restart the
+    /// lock delay. Bluetooth readings near the limit jump around; without this a
+    /// phone a few meters away may never read "far" for the whole delay in one go.
+    public var farInterruptionTolerance: TimeInterval
+    /// Staying this long inside `sustainedReturnDistance` also counts as being
+    /// back. A phone in a pocket, with your body in the way, can sit just
+    /// outside `unlockDistance` for as long as you're at the desk.
+    public var sustainedReturnDelay: TimeInterval
 
-    public init(lockDistance: Double, unlockDistance: Double, lockDelay: TimeInterval, signalLossTimeout: TimeInterval?) {
+    public init(lockDistance: Double, unlockDistance: Double, lockDelay: TimeInterval, signalLossTimeout: TimeInterval?,
+                farInterruptionTolerance: TimeInterval = 3, sustainedReturnDelay: TimeInterval = 4) {
         self.lockDistance = lockDistance
         self.unlockDistance = min(unlockDistance, lockDistance)
         self.lockDelay = lockDelay
         self.signalLossTimeout = signalLossTimeout
+        self.farInterruptionTolerance = farInterruptionTolerance
+        self.sustainedReturnDelay = sustainedReturnDelay
+    }
+
+    /// Halfway between the unlock and the lock distance.
+    public var sustainedReturnDistance: Double {
+        (unlockDistance + lockDistance) / 2
     }
 }
 
@@ -43,6 +59,12 @@ public struct ProximityConfig: Equatable {
 public struct ProximityPolicy {
     public private(set) var zone: ProximityZone = .unknown
     public private(set) var farSince: Date?
+    /// First not-far tick since the last far one; tells a short dip from a real return.
+    private var notFarSince: Date?
+    /// Since when the phone has been inside the sustained-return distance while away.
+    private var returnSince: Date?
+    /// The screen was unlocked by hand while the phone counted as away.
+    private var unlockedWhileAway = false
 
     public init() {}
 
@@ -51,6 +73,19 @@ public struct ProximityPolicy {
     /// were away still unlocks it.
     public mutating func resetTimers() {
         farSince = nil
+        notFarSince = nil
+        returnSince = nil
+    }
+
+    /// The screen was unlocked (by you or by auto-unlock).
+    ///
+    /// If the phone still counts as away, the policy would otherwise wait for
+    /// it to come inside `unlockDistance` before it could ever lock again, and
+    /// a phone in your pocket may not read that close. So from now on any
+    /// reading inside the lock distance counts as "the phone is with you".
+    /// A phone that really is elsewhere keeps the Mac from re-locking, as before.
+    public mutating func screenUnlocked() {
+        if zone == .away { unlockedWhileAway = true }
     }
 
     /// - Parameters:
@@ -74,30 +109,79 @@ public struct ProximityPolicy {
 
         if (signalLost || tooFar) && suppressLock {
             farSince = nil
+            notFarSince = nil
+            returnSince = nil
             return .none
         }
 
         if signalLost || tooFar {
+            returnSince = nil
+            // A long enough stretch inside the lock distance restarts the delay;
+            // a short dip doesn't.
+            if let dip = notFarSince, now.timeIntervalSince(dip) > config.farInterruptionTolerance {
+                farSince = nil
+            }
+            notFarSince = nil
             let since = farSince ?? now
             farSince = since
             // A lost signal already waited `signalLossTimeout`, don't add the delay on top.
             let delay = signalLost ? 0 : config.lockDelay
             if zone != .away, now.timeIntervalSince(since) >= delay {
                 zone = .away
+                unlockedWhileAway = false
                 return .lock
             }
             return .none
         }
 
-        farSince = nil
-
-        if closeEnough, zone != .near {
-            let wasAway = zone == .away
-            zone = .near
-            return wasAway ? .unlock : .none
+        // Not far on this tick. Keep the lock timer through a short dip, but
+        // being clearly back, or inside the lock distance for longer, clears it.
+        let dipStart = notFarSince ?? now
+        notFarSince = dipStart
+        if closeEnough || now.timeIntervalSince(dipStart) > config.farInterruptionTolerance {
+            farSince = nil
         }
 
-        // In the hysteresis band (between unlock and lock distance): hold the current zone.
+        if closeEnough {
+            returnSince = nil
+            unlockedWhileAway = false
+            if zone != .near {
+                let wasAway = zone == .away
+                zone = .near
+                return wasAway ? .unlock : .none
+            }
+            return .none
+        }
+
+        guard zone == .away, let returnDistance else {
+            returnSince = nil
+            return .none
+        }
+
+        // Unlocked by hand while away: the first reading inside the lock
+        // distance re-arms locking. Nothing to unlock, so no action.
+        if unlockedWhileAway, returnDistance <= config.lockDistance {
+            unlockedWhileAway = false
+            returnSince = nil
+            farSince = nil // left over from before the lock
+            zone = .near
+            return .none
+        }
+
+        // Inside the hysteresis band: hold the zone, unless you've been well
+        // inside the lock distance for a while.
+        if returnDistance <= config.sustainedReturnDistance {
+            let since = returnSince ?? now
+            returnSince = since
+            if now.timeIntervalSince(since) >= config.sustainedReturnDelay {
+                returnSince = nil
+                farSince = nil
+                zone = .near
+                return .unlock
+            }
+        } else {
+            returnSince = nil
+        }
         return .none
     }
 }

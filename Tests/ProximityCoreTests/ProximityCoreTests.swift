@@ -141,6 +141,93 @@ final class ProximityPolicyTests: XCTestCase {
         XCTAssertEqual(p.update(distance: 0.5, signalAge: 0, now: at(0), config: config), .none)
     }
 
+    // MARK: Stability near the limit
+
+    /// near at 0, then far from 1 s on; returns a policy with a running lock timer.
+    private func startedLeaving() -> ProximityPolicy {
+        var p = ProximityPolicy()
+        _ = p.update(distance: 1, signalAge: 0, now: at(0), config: config)
+        return p
+    }
+
+    /// Locked by distance at 10 s.
+    private func lockedAway() -> ProximityPolicy {
+        var p = startedLeaving()
+        _ = p.update(distance: 4, signalAge: 0, now: at(1), config: config)
+        XCTAssertEqual(p.update(distance: 4, signalAge: 0, now: at(10), config: config), .lock)
+        return p
+    }
+
+    func testShortDipDoesNotRestartLockDelay() {
+        var p = startedLeaving()
+        for t in [1.0, 2, 3] { XCTAssertEqual(p.update(distance: 4, signalAge: 0, now: at(t), config: config), .none) }
+        // Two noisy readings just inside the 3 m limit.
+        for t in [4.0, 5] { XCTAssertEqual(p.update(distance: 2.8, signalAge: 0, now: at(t), config: config), .none) }
+        XCTAssertEqual(p.update(distance: 4, signalAge: 0, now: at(6), config: config), .lock)
+    }
+
+    func testLongDipRestartsLockDelay() {
+        var p = startedLeaving()
+        for t in [1.0, 2] { _ = p.update(distance: 4, signalAge: 0, now: at(t), config: config) }
+        for t in [3.0, 4, 5, 6, 7] { XCTAssertEqual(p.update(distance: 2.8, signalAge: 0, now: at(t), config: config), .none) }
+        XCTAssertEqual(p.farSince, nil)
+        for t in [8.0, 9, 10, 11, 12] { XCTAssertEqual(p.update(distance: 4, signalAge: 0, now: at(t), config: config), .none) }
+        XCTAssertEqual(p.update(distance: 4, signalAge: 0, now: at(13), config: config), .lock)
+    }
+
+    func testComingClearlyBackCancelsTheTimerAtOnce() {
+        var p = startedLeaving()
+        for t in [1.0, 2, 3, 4] { _ = p.update(distance: 4, signalAge: 0, now: at(t), config: config) }
+        _ = p.update(distance: 1, signalAge: 0, now: at(5), config: config)
+        XCTAssertEqual(p.farSince, nil)
+        XCTAssertEqual(p.update(distance: 4, signalAge: 0, now: at(6), config: config), .none)
+    }
+
+    func testStayingInsideTheBandCountsAsBack() {
+        var p = lockedAway()
+        // 2 m: outside the 1.5 m unlock distance, inside the 2.25 m midpoint.
+        for t in [11.0, 12, 13, 14] { XCTAssertEqual(p.update(distance: 2, signalAge: 0, now: at(t), config: config), .none) }
+        XCTAssertEqual(p.update(distance: 2, signalAge: 0, now: at(15), config: config), .unlock)
+        XCTAssertEqual(p.zone, .near)
+    }
+
+    func testOuterBandNeverCountsAsBack() {
+        var p = lockedAway()
+        // 2.6 m: inside the lock distance but beyond the midpoint.
+        for t in stride(from: 11.0, through: 40, by: 1) {
+            XCTAssertEqual(p.update(distance: 2.6, signalAge: 0, now: at(t), config: config), .none)
+        }
+        XCTAssertEqual(p.zone, .away)
+    }
+
+    func testSustainedReturnMustBeUnbroken() {
+        var p = lockedAway()
+        for t in [11.0, 12, 13] { XCTAssertEqual(p.update(distance: 2, signalAge: 0, now: at(t), config: config), .none) }
+        XCTAssertEqual(p.update(distance: 2.6, signalAge: 0, now: at(14), config: config), .none) // restarts
+        for t in [15.0, 16, 17, 18] { XCTAssertEqual(p.update(distance: 2, signalAge: 0, now: at(t), config: config), .none) }
+        XCTAssertEqual(p.update(distance: 2, signalAge: 0, now: at(19), config: config), .unlock)
+    }
+
+    func testLocksAgainAfterManualUnlockWithPhoneInTheBand() {
+        var p = lockedAway()
+        // You come back and unlock with Touch ID; the phone in your pocket reads 2.6 m.
+        p.screenUnlocked()
+        XCTAssertEqual(p.update(distance: 2.6, signalAge: 0, now: at(20), config: config), .none)
+        XCTAssertEqual(p.zone, .near)
+        // You leave again: it has to lock.
+        for t in [21.0, 22, 23, 24, 25] { XCTAssertEqual(p.update(distance: 4, signalAge: 0, now: at(t), config: config), .none) }
+        XCTAssertEqual(p.update(distance: 4, signalAge: 0, now: at(26), config: config), .lock)
+    }
+
+    func testManualUnlockWithPhoneElsewhereDoesNotRelock() {
+        var p = lockedAway()
+        p.screenUnlocked()
+        for t in stride(from: 20.0, through: 60, by: 1) {
+            XCTAssertEqual(p.update(distance: 6, signalAge: 0, now: at(t), config: config), .none)
+        }
+        XCTAssertEqual(p.zone, .away)
+    }
+
     func testUnlockDistanceIsClampedToLockDistance() {
         let c = ProximityConfig(lockDistance: 2, unlockDistance: 5, lockDelay: 0, signalLossTimeout: nil)
         XCTAssertEqual(c.unlockDistance, 2)

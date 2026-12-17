@@ -261,6 +261,30 @@ final class ScreenController {
         return .stillLocked
     }
 
+    // MARK: - Staying awake while locked
+
+    private var awakeAssertion: IOPMAssertionID?
+
+    /// Keeps the Mac (not the display) from idle-sleeping for `seconds`.
+    /// Closing the lid still puts it to sleep.
+    func holdAwake(for seconds: TimeInterval) {
+        releaseAwake()
+        var assertion: IOPMAssertionID = 0
+        let result = IOPMAssertionCreateWithDescription(
+            kIOPMAssertionTypePreventUserIdleSystemSleep as CFString,
+            "ProximityLock waiting to unlock" as CFString,
+            nil, nil, nil,
+            seconds,
+            kIOPMAssertionTimeoutActionRelease as CFString,
+            &assertion)
+        if result == kIOReturnSuccess { awakeAssertion = assertion }
+    }
+
+    func releaseAwake() {
+        if let assertion = awakeAssertion { IOPMAssertionRelease(assertion) }
+        awakeAssertion = nil
+    }
+
     private static func declareUserActivity() -> IOPMAssertionID? {
         var assertion: IOPMAssertionID = 0
         let result = IOPMAssertionDeclareUserActivity("ProximityLock unlock" as CFString, kIOPMUserActiveLocal, &assertion)
