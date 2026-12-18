@@ -290,6 +290,7 @@ final class ProximityEngine: BluetoothMonitorDelegate {
         note("Locked: \(reason)")
         gate.proximityLockRequested(at: Date())
         screen.lock()
+        confirmLock(retry: true)
         guard settings.notifyOnLock else { return }
         var body = notice
         if settings.autoUnlock, unlockPassword != nil {
@@ -297,6 +298,33 @@ final class ProximityEngine: BluetoothMonitorDelegate {
         }
         notifier.remove([.unlockFailed])
         notifier.post(.locked, title: "Mac locked", body: body)
+    }
+
+    /// Checks 2 s after a lock request that the screen really locked, and asks
+    /// once more if it didn't. Without this a lock that macOS dropped would
+    /// leave the Mac open until you came back and left again.
+    private func confirmLock(retry: Bool) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in
+            guard let self else { return }
+            self.screen.reconcileLockState(immediately: true)
+            // A request still open means no lock happened since (so you
+            // didn't unlock it yourself in the meantime either).
+            guard !self.screen.isLocked, self.gate.lockRequestedAt != nil,
+                  self.policy.zone == .away, self.settings.enabled, self.sessionActive else { return }
+            if retry {
+                self.note("The screen didn't lock, trying again")
+                self.gate.proximityLockRequested(at: Date())
+                self.screen.lock()
+                self.confirmLock(retry: false)
+            } else {
+                self.note("Couldn't lock the screen")
+                if self.settings.notifyOnLock {
+                    self.notifier.post(.unlockFailed, title: "Couldn't lock your Mac",
+                                       body: "macOS didn't lock the screen. Lock it yourself if you're away.")
+                }
+            }
+            self.onUpdate?()
+        }
     }
 
     /// Bluetooth stops when the Mac goes to sleep, so a sleeping Mac can't see
@@ -403,8 +431,15 @@ final class ProximityEngine: BluetoothMonitorDelegate {
 
     func bluetoothMonitor(_ monitor: BluetoothMonitor, didReceiveRSSI rssi: Int, from id: UUID) {
         guard let track = tracks[id] else { return }
-        track.lastSignal = Date()
+        let now = Date()
+        track.lastSignal = now
         track.estimator.add(rssi: rssi)
+        // Locked and waiting for you: decide on this reading right away
+        // instead of on the next 1 s tick.
+        if waitingToUnlock, now.timeIntervalSince(lastEvaluation) >= 0.25 {
+            evaluate(now: now, onTimer: false)
+            onUpdate?()
+        }
         if id == calibratingDevice { measurement?.samples.append(rssi) }
         // Cheap string compare per sample; UserDefaults is only written when the name changes.
         if let name = monitor.name(for: id), name != track.knownName {
@@ -475,11 +510,31 @@ final class ProximityEngine: BluetoothMonitorDelegate {
         meters.map { String(format: "~%.1f m", $0) } ?? "no signal"
     }
 
+    /// Our own lock is on and an auto-unlock is still possible.
+    private var waitingToUnlock: Bool {
+        screen.isLocked && gate.lockedByUs && !gate.isClosed && settings.autoUnlock
+            && unlockPassword != nil && !screen.isUnlocking
+    }
+
+    private var lastEvaluation = Date.distantPast
+    private var ticks = 0
+
     private func tick() {
         defer { onUpdate?() }
+        ticks += 1
+        // Catches a lock or unlock notification that never arrived.
+        if ticks % 5 == 0 { screen.reconcileLockState() }
+        bluetooth.fastReturn = waitingToUnlock
         bluetooth.poll()
         let now = Date()
         recordHistory(now: now)
+        evaluate(now: now, onTimer: true)
+    }
+
+    /// One decision. Runs on every tick, and between ticks on a fresh reading
+    /// while the Mac waits to unlock.
+    private func evaluate(now: Date, onTimer: Bool) {
+        lastEvaluation = now
         guard settings.enabled, bluetooth.state == .poweredOn,
               sessionActive, !isCalibrating else {
             holdReason = nil
@@ -547,7 +602,7 @@ final class ProximityEngine: BluetoothMonitorDelegate {
         // window: the 6 s median lags, and would keep "seeing" you far for a few
         // seconds after a lock caused by a brief dip.
         let farRightNow = recentDistance.map { $0 > config.lockDistance } ?? (signalAge >= 5)
-        if screen.isLocked, farRightNow {
+        if onTimer, screen.isLocked, farRightNow { // counted in seconds, so ticks only
             gate.phoneAwayTick()
         }
 

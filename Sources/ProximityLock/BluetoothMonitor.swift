@@ -56,6 +56,13 @@ final class BluetoothMonitor: NSObject, CBCentralManagerDelegate, CBPeripheralDe
         }
     }
 
+    /// Set while the Mac is locked and waiting for you: a device that is out of
+    /// range is then searched for with the most responsive scan, so its first
+    /// packet on your way back is heard at once instead of on the next 30 s rescan.
+    var fastReturn = false {
+        didSet { if oldValue != fastReturn { updateScanning() } }
+    }
+
     var state: CBManagerState { central.state }
 
     func isConnected(_ id: UUID) -> Bool { peripherals[id]?.state == .connected }
@@ -211,7 +218,9 @@ final class BluetoothMonitor: NSObject, CBCentralManagerDelegate, CBPeripheralDe
     /// - Every device connected and its RSSI reads working: no scanning at all.
     /// - A connection whose reads stalled, or a device in range but not (yet)
     ///   connected: duplicates, as that device's signal source.
-    /// - A device out of range: plain scan, one callback per device, restarted
+    /// - Locked and waiting for you, a device out of range: duplicates, so the
+    ///   unlock isn't held up.
+    /// - A device out of range otherwise: plain scan, one callback per device, restarted
     ///   every 30 s so a returning device is reported again; the pending
     ///   connection does the rest.
     private func updateScanning() {
@@ -222,6 +231,7 @@ final class BluetoothMonitor: NSObject, CBCentralManagerDelegate, CBPeripheralDe
             devices[id].map { now.timeIntervalSince($0.lastSeen) < 60 } ?? false
         }
         let wantDuplicates = isPickerOpen || pollingStalled(now: now) || disconnectedInRange
+            || (fastReturn && !disconnected.isEmpty)
         let wanted = wantDuplicates || !disconnected.isEmpty
         guard wanted else {
             if central.isScanning { central.stopScan() }
