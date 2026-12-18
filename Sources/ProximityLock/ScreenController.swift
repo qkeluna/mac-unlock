@@ -35,7 +35,26 @@ final class ScreenController {
         observers.forEach { DistributedNotificationCenter.default().removeObserver($0) }
     }
 
+    /// The lock state arrives as notifications; one that gets lost would leave
+    /// this wrong for good. Called every few seconds to compare with the window server.
+    /// The two sources can disagree for a moment while the screen is locking
+    /// or unlocking, so a difference only counts the second time in a row,
+    /// unless `immediately` is set.
+    func reconcileLockState(immediately: Bool = false) {
+        let actual = Self.sessionIsLocked()
+        guard actual != isLocked else { mismatchSeen = false; return }
+        if immediately || mismatchSeen {
+            mismatchSeen = false
+            setLocked(actual)
+        } else {
+            mismatchSeen = true
+        }
+    }
+
+    private var mismatchSeen = false
+
     private func setLocked(_ locked: Bool) {
+        mismatchSeen = false
         guard locked != isLocked else { return }
         isLocked = locked
         appLog.info("Screen \(locked ? "locked" : "unlocked", privacy: .public)")
@@ -210,9 +229,16 @@ final class ScreenController {
         // Text Input Sources APIs must run on the main thread.
         let strokes = KeyTyper.strokes(for: password)
 
+        // The password check (Open Directory can take a moment) runs while the
+        // display wakes, instead of before it.
+        let check = PasswordCheck()
+        DispatchQueue.global(qos: .userInitiated).async {
+            check.matches = Self.verifyLoginPassword(password)
+            check.done.signal()
+        }
+
         typingQueue.async { [weak self] in
-            // Off the main thread: Open Directory can take a moment.
-            let outcome = Self.verifyLoginPassword(password) ? Self.performUnlock(strokes: strokes) : .wrongPassword
+            let outcome = Self.performUnlock(strokes: strokes, check: check)
             DispatchQueue.main.async {
                 if let assertion { IOPMAssertionRelease(assertion) }
                 self?.isUnlocking = false
@@ -223,16 +249,22 @@ final class ScreenController {
     }
 
     /// Runs on the typing queue.
-    private static func performUnlock(strokes: [KeyTyper.Stroke]) -> UnlockOutcome {
+    private static func performUnlock(strokes: [KeyTyper.Stroke], check: PasswordCheck) -> UnlockOutcome {
         // 1. Wait for the display to actually be on: keystrokes sent while it is
         //    still waking are swallowed.
         let display = CGMainDisplayID()
+        let wasAsleep = CGDisplayIsAsleep(display) != 0
         let deadline = Date().addingTimeInterval(5)
         while CGDisplayIsAsleep(display) != 0 && Date() < deadline {
             _ = declareUserActivity().map { IOPMAssertionRelease($0) }
             usleep(100_000)
         }
-        usleep(700_000)
+        // A display that was already on needs no time to settle.
+        usleep(wasAsleep ? 700_000 : 200_000)
+
+        // Nothing is typed unless the saved password is still the right one.
+        check.done.wait()
+        guard check.matches else { return .wrongPassword }
 
         // 2. Never type the password anywhere but our own, locked session.
         guard sessionIsOnConsole() else { return .notOnConsole }
@@ -241,7 +273,7 @@ final class ScreenController {
         // 3. A modifier-only key press brings up / focuses the password field
         //    without typing anything into it.
         tap(keyCode: CGKeyCode(kVK_Shift))
-        usleep(500_000)
+        usleep(wasAsleep ? 500_000 : 350_000)
         guard sessionIsOnConsole() else { return .notOnConsole }
         guard sessionIsLocked() else { return .notLocked }
 
@@ -254,11 +286,17 @@ final class ScreenController {
         tap(keyCode: CGKeyCode(kVK_Return))
 
         // 5. Verify.
-        for _ in 0..<30 {
-            usleep(100_000)
+        for _ in 0..<60 {
+            usleep(50_000)
             if !sessionIsLocked() { return .unlocked }
         }
         return .stillLocked
+    }
+
+    /// Result of the background password check, handed to the typing queue.
+    private final class PasswordCheck {
+        var matches = false
+        let done = DispatchSemaphore(value: 0)
     }
 
     // MARK: - Staying awake while locked

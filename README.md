@@ -101,6 +101,8 @@ Safety rules:
 - 10 second grace period after launch, after wake from sleep, and after changing the device. The Mac is not locked then, while Bluetooth reconnects. Unlocking still works.
 - **It stays awake to see you come back.** Bluetooth stops when the Mac sleeps. After ProximityLock locks the Mac, with auto-unlock on, it keeps the Mac (not the display) from idle sleep for the auto-unlock time limit, an hour at most. This uses some battery. Closing the lid still puts the Mac to sleep.
 - If Bluetooth itself is turned off, that is not treated as "phone gone".
+- **A lock is confirmed.** 2 s after asking macOS to lock, it checks that the screen really locked, asks once more if not, and tells you if that fails too.
+- The lock state is compared with the window server every 5 s, so a missed lock or unlock event can't leave the app out of step.
 
 ## Tuning tips
 
@@ -120,6 +122,16 @@ Safety rules:
   - **Recent Activity** in the menu shows each lock and unlock with its reason (distance, signal lost, Mac in use), and for a lock how long there had been no keyboard or mouse input.
   - Logs: `log stream --predicate 'subsystem == "dev.personal.ProximityLock"'`
 - **Keychain prompt on launch.** That happens after a rebuild changes the signature. Click *Always Allow*. The password is read at launch, while you are at the Mac, so the prompt never appears behind the lock screen.
+
+## Speed
+
+Coming back is the part that should feel instant, so while the Mac waits to unlock:
+
+- A device that went out of range is searched for with the most responsive scan, so its first packet is heard at once.
+- Each new reading is judged as it arrives, not on the next 1 s tick.
+- The saved password is checked while the display wakes, not before. When the display is already on, the settling pauses are shorter (about 0.65 s less).
+
+Outside that window nothing changes: one read per second, and no scanning while connected.
 
 ## Resource use
 
